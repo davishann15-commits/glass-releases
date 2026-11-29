@@ -203,32 +203,69 @@ struct GlassBackground: View {
             if wash, let a = look.album {
                 // A new song's colors bloom out from the artwork over 1.4 s, as on the
                 // desktop (smoothstep ≈ ease in-out); with Reduce Motion they change in place.
+                // (Before iOS 18 they fade in instead: see `MeshWash`.)
                 MeshWash(colors: look.albumWash)
                     .id(a.cover)
-                    .transition(look.colorAnimation == nil ? .opacity : .asymmetric(insertion: .scale(scale: 0.15, anchor: bloomFrom).combined(with: .opacity), removal: .opacity))
+                    .transition(look.colorAnimation == nil || !MeshWash.blooms ? .opacity : .asymmetric(insertion: .scale(scale: 0.15, anchor: bloomFrom).combined(with: .opacity), removal: .opacity))
             }
         }
         .ignoresSafeArea()
     }
 }
 
-/// A soft three-color wash (album colors).
+/// A soft three-color wash (album colors): three large discs, each blurred until
+/// only its color is left.
+///
+/// On iOS 18 and later that's a live blur, and a new song's wash grows out of the
+/// artwork. On iOS 17 the same picture came out as three plain circles and the album's
+/// colors never spread over the page, so there each disc is drawn already soft (a
+/// gradient with a blurred disc's falloff, which needs no blur) and the wash fades in.
 struct MeshWash: View {
     let colors: [Color]
+    /// The blur's radius, and (it's a Gaussian's) how far a disc's edge spreads each way.
+    private static let soften: CGFloat = 90
+    /// Whether a new wash grows out of the artwork (else it fades in).
+    static var blooms: Bool {
+        if #available(iOS 18.0, *) { true } else { false }
+    }
+
     var body: some View {
         GeometryReader { g in
             ZStack {
                 ForEach(Array(colors.prefix(3).enumerated()), id: \.offset) { i, c in
-                    Circle()
-                        .fill(c)
-                        .frame(width: g.size.width * 1.1, height: g.size.width * 1.1)
+                    disc(c, radius: g.size.width * 0.55)
                         .offset(x: [-0.3, 0.35, -0.1][i] * g.size.width, y: [-0.25, 0.1, 0.45][i] * g.size.height)
-                        .blur(radius: 90)
                         .opacity(0.55)
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
         }
         .allowsHitTesting(false)
+    }
+
+    @ViewBuilder private func disc(_ color: Color, radius: CGFloat) -> some View {
+        if #available(iOS 18.0, *) {
+            Circle()
+                .fill(color)
+                .frame(width: radius * 2, height: radius * 2)
+                .blur(radius: Self.soften)
+        } else {
+            let reach = radius + Self.soften * 2.4
+            Circle()
+                .fill(RadialGradient(stops: Self.falloff(radius: radius, reach: reach, color: color), center: .center, startRadius: 0, endRadius: reach))
+                .frame(width: reach * 2, height: reach * 2)
+        }
+    }
+
+    /// How much of a disc of `radius`, blurred by `soften`, is left at each distance
+    /// from its center out to `reach`: all of it well inside, half at its edge, none
+    /// a couple of blur radii out (a Gaussian's S-curve, near enough).
+    static func falloff(radius: CGFloat, reach: CGFloat, color: Color) -> [Gradient.Stop] {
+        let steps = 16
+        return (0...steps).map { k in
+            let at = CGFloat(k) / CGFloat(steps)
+            let left = k == steps ? 0 : 1 / (1 + exp(1.702 * Double((at * reach - radius) / soften)))
+            return Gradient.Stop(color: color.opacity(left), location: at)
+        }
     }
 }

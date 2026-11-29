@@ -37,7 +37,7 @@ fn main() {
     }
     let sim = target.ends_with("-sim");
     let sdk = if sim { "iphonesimulator" } else { "iphoneos" };
-    let min = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "26.0".into());
+    let min = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "17.0".into());
     let triple = if sim { format!("arm64-apple-ios{min}-simulator") } else { format!("arm64-apple-ios{min}") };
     let sysroot = String::from_utf8(std::process::Command::new("xcrun").args(["--sdk", sdk, "--show-sdk-path"]).output().expect("xcrun").stdout).expect("sdk path").trim().to_string();
     let flags = format!("-target {triple} -isysroot {sysroot} -O2");

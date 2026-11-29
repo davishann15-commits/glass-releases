@@ -63,6 +63,10 @@ async fn observe(sp: Weak<Sp>) -> Result<()> {
                             }
                             tokio::time::sleep(std::time::Duration::from_secs(2 * tries)).await;
                         }
+                        // The reply carries the player state: the app reads it now.
+                        if let Some(f) = &sp.on_change {
+                            f();
+                        }
                     }
                     _ => {}
                 }
@@ -141,7 +145,11 @@ impl Sp {
 
     /// `GET /me/player`: null when nothing is active, like the Web API's 204.
     pub(super) async fn player_json(&self) -> Result<Value> {
-        let Some(c) = self.cluster() else { return Ok(Value::Null) };
+        // No player state yet is "not ready", not "nothing is playing". (It read as
+        // nothing playing: each time this connection was replaced, as it is whenever
+        // Spotify closes it, the bar showed the song this computer was playing as
+        // paused, and the next Play started it over.)
+        let Some(c) = self.cluster() else { bail!("503 player state isn't ready yet") };
         if c.active_device_id.is_empty() {
             return Ok(Value::Null);
         }

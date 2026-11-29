@@ -19,6 +19,21 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// How long starting an engine may take (it takes a second or two). librespot signs
+/// in with no time limit of its own: on a network that has stalled, a start waited for
+/// as long as that lasted, and no other is made meanwhile, so nothing played on this
+/// device until the app was restarted. Past this it has failed, and is tried again.
+pub const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `start` (an access token, then `Engine::start`), given up on after `START_WITHIN`.
+pub async fn started_in_time<T>(start: impl Future<Output = Result<T>>) -> Result<T> {
+    started_within(START_WITHIN, start).await
+}
+
+async fn started_within<T>(limit: std::time::Duration, start: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, start).await.unwrap_or_else(|_| Err(anyhow!("no answer from Spotify in time")))
+}
+
 /// How Spotify shows this device to the account's other apps.
 #[cfg(glass_mobile)]
 const DEVICE_TYPE: DeviceType = DeviceType::Smartphone;
@@ -54,7 +69,20 @@ pub enum EngineEvent {
     },
     Stopped,
     EndOfTrack,
+    /// Spotify doesn't offer this song here (or it's a local file this device doesn't
+    /// have): Connect has moved on to the next one.
     Unavailable,
+    /// The song couldn't be fetched just now: the network, Spotify's servers, or a
+    /// connection that died without the session knowing yet. Nothing is wrong with the
+    /// song and nothing was skipped: it waits at `position_ms` (while loading, or
+    /// paused mid-song), and the app reconnects and carries on from there.
+    Failed {
+        uri: String,
+        position_ms: u32,
+    },
+    /// The audio output couldn't be opened, or stopped taking audio, and playback
+    /// paused because of it: why, in the output's words.
+    Output(String),
     Volume(u16),
     Shuffle(bool),
     Repeat {
@@ -97,7 +125,6 @@ pub struct Engine {
     /// Given up: dropped by the app, or reported lost. It reports nothing more.
     gone: Arc<AtomicBool>,
     /// Its Connect task has ended.
-    #[cfg_attr(not(glass_mobile), allow(dead_code))]
     ended: Arc<AtomicBool>,
 }
 
@@ -173,12 +200,21 @@ impl Engine {
         let volume = Box::new(mixer::NoOpVolume);
         #[cfg(not(glass_mobile))]
         let volume = mixer.get_soft_volume();
-        // The output opens when something first plays here, not before (see `DspSink`).
-        let player = Player::new(player_config, session.clone(), volume, move || Box::new(DspSink::new(Box::new(audio_backend::try_open_default), dsp)));
-
         let on_event = Arc::new(on_event);
         let gone = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
+        // The output opens when something first plays here, not before (see `DspSink`).
+        // When it can't be used the player pauses; the app hears why.
+        let output_failed = {
+            let (gone, on_event) = (gone.clone(), on_event.clone());
+            move |why: String| {
+                if !gone.load(Ordering::SeqCst) {
+                    on_event(EngineEvent::Output(why));
+                }
+            }
+        };
+        let player = Player::new(player_config, session.clone(), volume, move || Box::new(DspSink::new(Box::new(audio_backend::try_open_default), dsp).reporting(Box::new(output_failed))));
+
         // "Lost" once per engine, from whichever sign comes first: the player's
         // SessionDisconnected, or the Connect task ending (librespot's event used to come
         // only after requests that fail when the network is what went away). Without
@@ -187,6 +223,7 @@ impl Engine {
             let (gone, on_event) = (gone.clone(), on_event.clone());
             Arc::new(move || {
                 if !gone.swap(true, Ordering::SeqCst) {
+                    log::warn!("player: the connection to Spotify is gone");
                     on_event(EngineEvent::SessionLost);
                 }
             })
@@ -207,9 +244,16 @@ impl Engine {
         let mut events = player.get_player_event_channel();
         let lost_event = lost.clone();
         let on_player_event = on_event.clone();
+        let player_gone = gone.clone();
         tokio::spawn(async move {
             let on_event = on_player_event;
             while let Some(ev) = events.recv().await {
+                // An engine the app let go of (or was told is lost) has nothing more to
+                // say: its last events (the pause as it shuts down) would otherwise
+                // arrive after the new engine's first ones and pause the bar again.
+                if player_gone.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let mapped = match ev {
                     PlayerEvent::Playing { track_id, position_ms, .. } => Some(EngineEvent::Playing { uri: track_id.to_uri().unwrap_or_default(), position_ms }),
                     PlayerEvent::Paused { position_ms, .. } => Some(EngineEvent::Paused { position_ms }),
@@ -221,6 +265,7 @@ impl Engine {
                     PlayerEvent::Stopped { .. } => Some(EngineEvent::Stopped),
                     PlayerEvent::EndOfTrack { .. } => Some(EngineEvent::EndOfTrack),
                     PlayerEvent::Unavailable { .. } => Some(EngineEvent::Unavailable),
+                    PlayerEvent::Failed { track_id, position_ms, .. } => Some(EngineEvent::Failed { uri: track_id.to_uri().unwrap_or_default(), position_ms }),
                     PlayerEvent::VolumeChanged { volume } => Some(EngineEvent::Volume(volume)),
                     PlayerEvent::ShuffleChanged { shuffle } => Some(EngineEvent::Shuffle(shuffle)),
                     PlayerEvent::RepeatChanged { context, track } => Some(EngineEvent::Repeat { context, track }),
@@ -231,6 +276,11 @@ impl Engine {
                     _ => None,
                 };
                 if let Some(m) = mapped {
+                    // For the log (see `logs`): what the player did, as it did it.
+                    match &m {
+                        EngineEvent::Position { .. } | EngineEvent::Volume(_) | EngineEvent::Track(_) | EngineEvent::Dj { .. } | EngineEvent::Upcoming(_) => {}
+                        other => log::info!("player: {other:?}"),
+                    }
                     on_event(m);
                 }
             }
@@ -268,7 +318,6 @@ impl Engine {
     }
 
     /// The engine can still play: its Connect task runs and its session is valid.
-    #[cfg_attr(not(glass_mobile), allow(dead_code))]
     pub fn running(&self) -> bool {
         !self.gone.load(Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst) && !self.session.is_invalid()
     }
@@ -404,6 +453,15 @@ mod tests {
         engine.spirc.pause().ok();
         assert!(spoken > 0, "X said something");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A start that never answers (a stalled network) ends as a failure, which the app
+    /// tries again; one that answers is passed through.
+    #[tokio::test]
+    async fn a_start_that_never_answers_fails() {
+        let stalled = started_within(Duration::from_millis(50), std::future::pending::<Result<()>>()).await;
+        assert!(stalled.is_err_and(|e| e.to_string().contains("in time")));
+        assert_eq!(started_in_time(async { Ok(7) }).await.unwrap(), 7);
     }
 
     #[test]
@@ -545,6 +603,116 @@ mod tests {
         downloads.remove(Some(key), engine.session.cache().cloned());
         assert!(!downloads.has_file(&uri));
         println!("ok  download removed");
+    }
+
+    /// The connection to Spotify ending mid-song (Spotify closes it every few hours;
+    /// here the session is shut down by hand): the engine says it's lost at once, not
+    /// when the song's next event comes (which was up to a song later), and a new
+    /// engine carries on from where the song was. Plays one Liked Song at volume 0 on
+    /// a test device (its own config). When something is playing on the account,
+    /// nothing is played or taken over: only the first half runs, on a device that
+    /// sits idle (unless `GLASS_LIVE_TAKE_OVER` is set: Spotify can go on saying a
+    /// device plays after it has stopped).
+    /// `cargo test --release live_lost_session -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_lost_session_is_noticed_at_once_and_playback_carries_on() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let creds = Cache::new(Some(config_dir()), None, None, None).unwrap().credentials().expect("sign in to Glass first");
+        let home = crate::config::test_dir("lost-session");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: an ignored test run on its own (its own device IDs).
+        unsafe { std::env::set_var("HOME", &home) };
+        let sp = crate::sp::Sp::connect_cached(creds.clone()).await.unwrap();
+        let mut playing = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(v) = sp.handle(&http::Method::GET, "/me/player", None, None).await {
+                playing = Some(v["is_playing"] == true);
+                break;
+            }
+        }
+        let Some(busy) = playing else {
+            println!("the account's player state didn't come; skipping");
+            return;
+        };
+        let busy = busy && std::env::var_os("GLASS_LIVE_TAKE_OVER").is_none();
+        let liked = sp.handle(&http::Method::GET, "/me/tracks?limit=50", None, Some(50)).await.unwrap();
+        let track = liked["items"].as_array().unwrap().iter().map(|i| &i["track"]).find(|t| t["is_local"] == false && t["duration_ms"].as_u64().unwrap_or(0) > 120_000).unwrap().clone();
+        let uri = track["uri"].as_str().unwrap().to_string();
+        println!("track: {} — {uri}", track["name"]);
+
+        let settings = Settings { volume: 0.0, device_name: "Glass (test)".into(), ..Default::default() };
+        let dsp = || Arc::new(DspParams::new(crate::dsp::DspState { eq_enabled: false, gains: [0.0; 6], mono: false }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Engine::start_with(&settings, creds.clone(), dsp(), move |e| {
+            let _ = tx.send(e);
+        })
+        .await
+        .unwrap();
+        if busy {
+            println!("something is playing on the account: an idle device only, nothing is played");
+            // Long enough to be registered as a device.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        } else {
+            engine.load(&json!({ "uris": [uri] }), PlayMode::default()).unwrap();
+            assert!(wait_for(&mut rx, |e| matches!(e, EngineEvent::Playing { .. })).await, "playback started");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        while rx.try_recv().is_ok() {}
+
+        // The connection goes. Nothing else happens in the song for a long while.
+        let gone_at = std::time::Instant::now();
+        engine.session.shutdown();
+        let lost = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(e) = rx.recv().await {
+                if matches!(e, EngineEvent::SessionLost) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(lost, "the engine said it was lost within 3 s of its session ending");
+        println!("ok  lost session reported after {:?}", gone_at.elapsed());
+        assert!(!engine.running());
+        drop(engine);
+        if busy {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = std::fs::remove_dir_all(home);
+            return;
+        }
+
+        // What the app does next: a new engine, the same song, from where it was.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Engine::start_with(&settings, creds, dsp(), move |e| {
+            let _ = tx.send(e);
+        })
+        .await
+        .unwrap();
+        let body = crate::recover::resume_body("", &uri, 60_000).unwrap();
+        engine.load(&body, PlayMode::default()).unwrap();
+        let at = tokio::time::timeout(Duration::from_secs(25), async {
+            while let Some(e) = rx.recv().await {
+                if let EngineEvent::Playing { uri: u, position_ms } = e
+                    && u == uri
+                {
+                    return Some(position_ms);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        engine.spirc.pause().ok();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(engine);
+        let _ = std::fs::remove_dir_all(home);
+        let at = at.expect("the new engine played the song");
+        assert!((55_000..70_000).contains(&at), "from where it was, not from the top: {at} ms");
+        println!("ok  a new engine carried on at {at} ms");
     }
 
     /// Starts one of your playlists on a test device at volume 0, with shuffle and

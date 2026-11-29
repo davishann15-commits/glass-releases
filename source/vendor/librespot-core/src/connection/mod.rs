@@ -64,10 +64,14 @@ impl From<APLoginFailed> for AuthenticationError {
 
 pub async fn connect(host: &str, port: u16, proxy: Option<&Url>) -> io::Result<Transport> {
     const TIMEOUT: Duration = Duration::from_secs(5);
-    tokio::time::timeout(TIMEOUT, {
+    // Glass: the time limit covers connecting too. Upstream's block here isn't
+    // `async`: it connects first, with no limit, and only the handshake is timed, so
+    // an access point that didn't answer was waited on for as long as TCP tries
+    // (over a minute) instead of the next one being tried.
+    tokio::time::timeout(TIMEOUT, async {
         let socket = crate::socket::connect(host, port, proxy).await?;
         debug!("Connection to AP established.");
-        handshake(socket)
+        handshake(socket).await
     })
     .await?
 }

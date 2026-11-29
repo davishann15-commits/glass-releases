@@ -16,6 +16,7 @@ use crate::lyrics::cache::Cache as LyricsCache;
 use crate::lyrics::service::{self as lyrics_service, LyricsState, ProviderSetting, Request as LyricsRequest, Resolved, Sources as LyricsSources, Status as LyricsStatus};
 use crate::lyrics::{Candidate, Outcome, ProviderId, TrackRef};
 use crate::model::{self, id_of, kind_of, s};
+use crate::recover;
 use crate::theme_config::ThemeStore;
 use crate::ui;
 use crate::user_config::ConfigStore;
@@ -615,6 +616,24 @@ pub(crate) struct PendingPlay {
     pub shuffle: Option<bool>,
     /// Started by the assistant, which works in the background: Now Playing doesn't open.
     pub quiet: bool,
+    /// What was playing here when the engine was lost, for the new one to carry on
+    /// with (see `recover`), rather than something just asked for: it plays on this
+    /// computer only, and not if something else has started playing meanwhile.
+    pub resume: bool,
+    /// Kept until then while the engine can't start (see `engine_start_failed`).
+    pub until: recover::Deadline,
+}
+
+impl PendingPlay {
+    /// A Play someone asked for.
+    pub fn asked(body: Value, shuffle: Option<bool>, quiet: bool) -> Self {
+        Self { body, shuffle, quiet, resume: false, until: recover::Deadline::within(recover::PLAY_WITHIN) }
+    }
+
+    /// What was playing, to carry on with.
+    pub fn resume(body: Value, shuffle: bool) -> Self {
+        Self { body, shuffle: Some(shuffle), quiet: true, resume: true, until: recover::Deadline::within(recover::RESUME_WITHIN) }
+    }
 }
 
 pub struct App {
@@ -680,8 +699,13 @@ pub struct App {
     pub log: NetLog,
     pub engine: Option<Engine>,
     pub engine_status: String,
-    /// A play request made while the engine was still connecting.
+    /// A play request made while the engine was still connecting, or what was playing
+    /// when the engine was lost, for the new one to carry on with.
     pub(crate) pending_play: Option<PendingPlay>,
+    /// A Play given to the engine that it hasn't answered yet (see `recover::ANSWER_WITHIN`).
+    load_watch: Option<recover::Asked>,
+    /// Playback here that failed lately (see `playback_failed`).
+    play_failures: recover::Failures,
     pub downloads: Downloads,
     /// Local files sharing with Glass on your other devices (while it's on).
     share: Option<crate::share::Share>,
@@ -924,6 +948,8 @@ impl App {
             engine: None,
             engine_status: "Not started".into(),
             pending_play: None,
+            load_watch: None,
+            play_failures: Default::default(),
             downloads: Downloads::load(),
             last_prune: Instant::now(),
             dsp,
@@ -1947,6 +1973,9 @@ impl App {
         let pause = gone && self.playing_here();
         if pause {
             self.apply(Action::TogglePlay);
+        } else if gone {
+            // Nor does it start again through the speakers once reconnected.
+            self.call_off_resume();
         }
         if let Some(l) = self.local.as_mut() {
             l.follow_output();
@@ -2142,7 +2171,7 @@ impl App {
     }
 
     fn play_body(&mut self, body: Value) {
-        self.start_play(PendingPlay { body, shuffle: None, quiet: false });
+        self.start_play(PendingPlay::asked(body, None, false));
     }
 
     /// The playback engine is connecting (at sign-in, or trying again), so a Play can
@@ -2163,12 +2192,15 @@ impl App {
         if !p.quiet && self.settings.now_playing_on_play && self.route != Route::NowPlaying {
             self.apply(Action::Navigate(Route::NowPlaying));
         }
-        // Nothing is playing anywhere and the engine is still connecting: play here once it's ready.
-        if self.pb.device.is_none() && self.engine_starting() {
+        // Nothing is playing anywhere and this computer's engine isn't up (still
+        // connecting, or it failed and waits to try again): play here once it is, and
+        // try now. (A Play while it waited used to go to "no device" and be lost.)
+        if self.pb.device.is_none() && self.engine.is_none() && self.auth_state == AuthState::SignedIn {
             if !p.quiet {
                 self.toast("Starting playback…");
             }
             self.pending_play = Some(p);
+            self.start_engine();
             return;
         }
         self.play_now(p.body, p.shuffle);
@@ -2186,9 +2218,17 @@ impl App {
             && let Some(e) = self.engine.as_ref()
         {
             if let Err(err) = e.load(&body, mode) {
-                self.toast(format!("Couldn't start playback: {err}"));
+                // Loading only fails when the engine is gone (its task ended, even if
+                // that isn't known yet): a new one plays it.
+                log::warn!("playback engine refused a load ({err}); starting a new one");
+                self.engine_lost(false);
+                self.pending_play = Some(PendingPlay::asked(body, shuffle, true));
+                self.pb.is_playing = true;
                 return;
             }
+            // The engine answers with the song loading; if nothing comes, `tick` asks again.
+            self.load_watch = Some(recover::Asked::new(&body, shuffle));
+            self.ctx.request_repaint_after(recover::ANSWER_WITHIN + Duration::from_millis(200));
             self.local_touched = Some(Instant::now());
             self.pb.shuffle = mode.shuffle;
             if let Some(c) = body["context_uri"].as_str() {
@@ -2216,6 +2256,9 @@ impl App {
     }
 
     fn transport(&mut self, local: impl FnOnce(&Engine), method: Method, path: &str) {
+        if self.replaced_dead_engine(self.pb.is_playing) {
+            return;
+        }
         if self.is_local()
             && let Some(e) = self.engine.as_ref()
         {
@@ -2396,6 +2439,15 @@ impl App {
                     }
                     return;
                 }
+                // Waiting to carry on once reconnected: a Pause calls that off.
+                if self.pb.is_playing && self.call_off_resume() {
+                    return;
+                }
+                if self.replaced_dead_engine(false) && self.pb.is_playing {
+                    // It had stopped anyway; this was a Pause.
+                    self.pb.is_playing = false;
+                    return;
+                }
                 // Settle the position under the old state first: a pause keeps the time
                 // played so far, and a resume doesn't count the time spent paused.
                 let playing = self.pb.is_playing;
@@ -2565,7 +2617,7 @@ impl App {
                         json!({ "context_uri": ctx_uri, "offset": { "uri": s(&item, "uri") }, "position_ms": pos })
                     };
                     // The same song carries on: no trip to Now Playing.
-                    self.start_play(PendingPlay { body, shuffle: None, quiet: true });
+                    self.start_play(PendingPlay::asked(body, None, true));
                     self.toast("Queue cleared");
                 }
             }
@@ -3093,6 +3145,7 @@ impl App {
                 self.saved_pending.clear();
                 self.used_at.clear();
                 self.pending_play = None;
+                self.load_watch = None;
                 self.engine_uri.clear();
                 self.back.clear();
                 self.fwd.clear();
@@ -3302,6 +3355,98 @@ impl App {
         });
     }
 
+    /// This computer's Connect device is gone (its session or connection ended):
+    /// start a new one. With `resume`, what was playing here carries on where it was
+    /// once it's up.
+    pub(crate) fn engine_lost(&mut self, resume: bool) {
+        let playing_here = self.is_local() && self.pb.is_playing && self.engine.is_some();
+        let body = if resume && playing_here { self.resume_body() } else { None };
+        self.engine_status = "Disconnected; reconnecting…".into();
+        // Not a device any more: a Play meanwhile waits for the engine instead of
+        // going to the old device.
+        if self.is_local() {
+            self.pb.device = None;
+        }
+        // (Only one engine is started at a time: when this one was already gone, its
+        // replacement is on its way.)
+        if self.engine.take().is_some() {
+            self.engine_launching = false;
+        }
+        self.engine_uri.clear();
+        self.load_watch = None;
+        self.start_engine();
+        match body {
+            Some(body) => {
+                log::info!("engine lost while playing; resuming once it's back");
+                self.pending_play = Some(PendingPlay::resume(body, self.pb.shuffle));
+            }
+            None if playing_here => self.pb.is_playing = false,
+            None => {}
+        }
+    }
+
+    /// Whatever waits to carry on here once reconnected is let go (a Pause, or the
+    /// headphones it was playing through are gone). True when something did.
+    fn call_off_resume(&mut self) -> bool {
+        if self.engine.is_some() || !self.pending_play.as_ref().is_some_and(|p| p.resume) {
+            return false;
+        }
+        self.pending_play = None;
+        self.pb.progress_ms = self.pb.position();
+        self.pb.progress_at = Some(Instant::now());
+        self.pb.is_playing = false;
+        true
+    }
+
+    /// Plays the song that's on from where it is, in its context.
+    pub(crate) fn resume_body(&self) -> Option<Value> {
+        recover::resume_body(&self.pb.context_uri, self.pb.uri(), self.pb.position())
+    }
+
+    /// Before a command for this computer's player: a dead engine (one whose loss
+    /// hasn't arrived yet) is replaced instead. True when it was.
+    fn replaced_dead_engine(&mut self, resume: bool) -> bool {
+        if self.is_local() && self.engine.as_ref().is_some_and(|e| !e.running()) {
+            self.engine_lost(resume);
+            return true;
+        }
+        false
+    }
+
+    /// A Play here that the engine never answered (see `recover::ANSWER_WITHIN`).
+    fn play_unanswered(&mut self) {
+        let Some(asked) = self.load_watch.take() else { return };
+        if self.is_local() && self.engine.is_some() {
+            log::warn!("a Play got no answer from the playback engine");
+            self.playback_failed(Some(asked.body), asked.shuffle);
+        }
+    }
+
+    /// Playback here failed for a reason that isn't the song: it couldn't be fetched
+    /// (`EngineEvent::Failed`), or a Play got no answer. A new engine plays `body`
+    /// (the same song, from where it was); when that has failed a couple of times in
+    /// a row too, it stays paused and says so (see `recover`).
+    pub(crate) fn playback_failed(&mut self, body: Option<Value>, shuffle: Option<bool>) {
+        let again = self.play_failures.again();
+        self.engine_lost(false);
+        match body.filter(|_| again) {
+            Some(body) => {
+                log::warn!("playback failed; reconnecting and trying again");
+                let mut p = PendingPlay::resume(body, self.pb.shuffle);
+                p.shuffle = shuffle.or(p.shuffle);
+                self.pending_play = Some(p);
+                self.pb.is_playing = true;
+            }
+            None => {
+                self.pending_play = None;
+                self.pb.progress_ms = self.pb.position();
+                self.pb.progress_at = Some(Instant::now());
+                self.pb.is_playing = false;
+                self.toast("Couldn't play that just now. Check your connection, then press play.");
+            }
+        }
+    }
+
     fn start_engine(&mut self) {
         let Some(api) = self.api.clone() else { return };
         if !self.is_premium() {
@@ -3320,14 +3465,14 @@ impl App {
         self.rt.spawn(async move {
             let ev_tx = tx.clone();
             let ev_ctx = ctx.clone();
-            let r = async {
+            let r = crate::engine::started_in_time(async {
                 let token = api.auth().bearer().await?;
                 Engine::start(&settings, token, dsp, move |e| {
                     let _ = ev_tx.send(Msg::Engine(e));
                     ev_ctx.request_repaint();
                 })
                 .await
-            }
+            })
             .await;
             let _ = tx.send(Msg::EngineReady(r.map_err(|e| e.to_string())));
             ctx.request_repaint();
@@ -3346,6 +3491,9 @@ impl App {
             self.next_poll = Instant::now();
         }
         self.was_focused = focused;
+        if self.load_watch.as_ref().is_some_and(recover::Asked::overdue) {
+            self.play_unanswered();
+        }
         if self.auth_state == AuthState::SignedIn {
             self.poll();
             if let Some((at, n)) = self.engine_retry
@@ -3771,6 +3919,7 @@ impl App {
                 self.engine_status = NEEDS_PREMIUM.into();
             }
             Msg::EngineReady(Ok(engine)) => {
+                log::info!("playback engine ready");
                 self.engine_launching = false;
                 self.engine_retry = None;
                 self.engine_status = format!("Ready · this computer appears as “{}”", self.settings.device_name);
@@ -3783,31 +3932,19 @@ impl App {
                 self.devices = None;
                 self.next_devices_poll = Instant::now() + Duration::from_secs(1);
                 self.poll_soon();
-                if let Some(p) = pending {
-                    self.start_play(p);
-                }
-            }
-            Msg::EngineReady(Err(e)) => {
-                self.engine_launching = false;
-                // The assistant said it would play once the player was ready: say it didn't.
-                if let Some(p) = self.pending_play.take() {
-                    // It isn't going to play: the button stops showing that it is.
-                    self.pb.is_playing = false;
-                    if p.quiet {
-                        self.ai.note(format!("Couldn't start playback on this computer: {e}."));
-                        self.ai.tell_model(format!("Playback on this computer couldn't start ({e}), so nothing is playing."));
+                match pending {
+                    // What was playing carries on here only: not if another device
+                    // started playing meanwhile, and not after a long wait.
+                    Some(p) if p.resume && (!self.is_local() || p.until.passed()) => {
+                        if self.is_local() {
+                            self.pb.is_playing = false;
+                        }
                     }
-                }
-                // Tried again by itself, less and less often (the network may be down for a while).
-                let tries = self.engine_retry.map_or(0, |(_, n)| n);
-                let wait = [5, 15, 30, 60, 120][(tries as usize).min(4)];
-                self.engine_retry = Some((Instant::now() + Duration::from_secs(wait), tries + 1));
-                self.ctx.request_repaint_after(Duration::from_secs(wait));
-                self.engine_status = format!("Playback engine failed: {e}. Trying again in {wait} s.");
-                if tries == 0 {
-                    self.toast("Can't play on this computer right now; other devices still work");
+                    Some(p) => self.start_play(p),
+                    None => {}
                 }
             }
+            Msg::EngineReady(Err(e)) => self.engine_start_failed(e),
             Msg::Engine(ev) => self.handle_engine(ev),
             Msg::Done { toast, invalidate, refresh_player, navigate } => {
                 if let Some(t) = toast {
@@ -3853,6 +3990,9 @@ impl App {
                 // Play and Pause mean exactly that: AirPods send Pause when
                 // they come off, and that must never start paused music.
                 let playing = if self.local_file_active() { self.local.as_ref().is_some_and(|l| l.is_playing()) } else { self.pb.is_playing };
+                if matches!(e, M::Pause | M::Stop) && !playing {
+                    self.call_off_resume();
+                }
                 let a = match e {
                     M::Play => (!playing).then_some(Action::TogglePlay),
                     M::Pause | M::Stop => playing.then_some(Action::TogglePlay),
@@ -3961,13 +4101,67 @@ impl App {
         }
     }
 
-    fn apply_player_state(&mut self, v: Value) {
+    /// The playback engine couldn't start. It's tried again by itself, less and less
+    /// often (the network may be down for a while). Something waiting to play keeps
+    /// waiting for a while (what was playing when the connection was lost, for
+    /// longer: see `recover`), then is let go.
+    pub(crate) fn engine_start_failed(&mut self, e: String) {
+        log::warn!("playback engine didn't start: {e}");
+        self.engine_launching = false;
+        let now = Instant::now();
+        let tries = self.engine_retry.map_or(0, |(_, n)| n);
+        // What the first failure says: something still waits to play (what was
+        // playing, or a Play just asked for), or nothing does.
+        let mut first = "Can't play on this computer right now; other devices still work";
+        match self.pending_play.take() {
+            Some(p) if !p.until.passed() => {
+                if p.resume {
+                    // Nothing sounds meanwhile: the bar waits where the song stopped.
+                    self.pb.progress_ms = self.pb.position();
+                    self.pb.progress_at = Some(now);
+                    self.pb.is_playing = false;
+                    first = "Lost the connection to Spotify. Playback carries on when it's back.";
+                } else {
+                    first = "Can't reach Spotify from this computer yet. Trying again…";
+                }
+                self.pending_play = Some(p);
+            }
+            Some(p) => {
+                // It isn't going to play: the button stops showing that it is.
+                self.pb.is_playing = false;
+                match (p.resume, p.quiet) {
+                    // Said when the connection was lost.
+                    (true, _) => {}
+                    // The assistant said it would play once the player was ready: say it didn't.
+                    (false, true) => {
+                        self.ai.note(format!("Couldn't start playback on this computer: {e}."));
+                        self.ai.tell_model(format!("Playback on this computer couldn't start ({e}), so nothing is playing."));
+                    }
+                    (false, false) if tries > 0 => self.toast("Couldn't start playback: Spotify can't be reached from this computer right now"),
+                    (false, false) => {}
+                }
+            }
+            None => {}
+        }
+        let wait = [5, 15, 30, 60, 120][(tries as usize).min(4)];
+        self.engine_retry = Some((now + Duration::from_secs(wait), tries + 1));
+        self.ctx.request_repaint_after(Duration::from_secs(wait));
+        self.engine_status = format!("Playback engine failed: {e}. Trying again in {wait} s.");
+        if tries == 0 {
+            self.toast(first);
+        }
+    }
+
+    pub(crate) fn apply_player_state(&mut self, v: Value) {
         if v.is_null() || v.get("device").is_none() {
             // Nothing is active anywhere. Keep the spot it stopped at, for Play to resume from.
             self.pb.progress_ms = self.pb.position();
             self.pb.progress_at = Some(Instant::now());
             self.pb.device = None;
-            self.pb.is_playing = false;
+            // (What's about to carry on here, once reconnected, still counts as playing.)
+            if !(self.engine.is_none() && self.pending_play.as_ref().is_some_and(|p| p.resume)) {
+                self.pb.is_playing = false;
+            }
             return;
         }
         let prev_uri = self.pb.uri().to_string();
@@ -4012,18 +4206,31 @@ impl App {
     }
 
     fn handle_engine(&mut self, ev: EngineEvent) {
+        // The engine answered the Play it was given.
+        if matches!(ev, EngineEvent::Loading { .. } | EngineEvent::Track(_) | EngineEvent::Playing { .. } | EngineEvent::Paused { .. } | EngineEvent::Unavailable | EngineEvent::Dj { .. }) {
+            self.load_watch = None;
+        }
         // These matter whether or not this computer is the one playing.
         match ev {
+            // Its connection to Spotify is gone (Spotify closes it now and then; a
+            // network change or a sleep ends it too): a new engine carries on with
+            // what was playing here.
             EngineEvent::SessionLost => {
-                self.engine_status = "Disconnected; reconnecting…".into();
-                // If this computer was the one playing, it isn't a device any more: a Play
-                // meanwhile waits for the engine instead of going to the old device.
-                if self.is_local() {
-                    self.pb.device = None;
+                self.engine_lost(true);
+                return;
+            }
+            // (Whether or not Spotify's state says so yet: the engine only fetches
+            // what it was told to play here.)
+            EngineEvent::Failed { uri, position_ms } => {
+                if self.engine.is_some() {
+                    log::warn!("couldn't fetch {uri} (at {position_ms} ms)");
+                    let body = recover::resume_body(&self.pb.context_uri, &uri, position_ms as u64);
+                    self.playback_failed(body, None);
                 }
-                self.engine = None;
-                self.engine_uri.clear();
-                self.start_engine();
+                return;
+            }
+            EngineEvent::Output(why) => {
+                self.toast(format!("Paused: this computer's audio output can't be used ({why})"));
                 return;
             }
             EngineEvent::Unavailable if self.is_local() => {
@@ -4085,10 +4292,16 @@ impl App {
                 self.pb.progress_at = Some(Instant::now());
                 self.media_resync = true;
             }
-            // The next song announces itself; a stop may mean another device took over.
+            // The next song announces itself; a stop may mean another device took over
+            // (Spotify's state says), or that there was nothing more to play.
             EngineEvent::EndOfTrack => {}
-            EngineEvent::Stopped => self.poll_soon(),
-            EngineEvent::Unavailable | EngineEvent::SessionLost | EngineEvent::Dj { .. } | EngineEvent::Upcoming(_) => {}
+            EngineEvent::Stopped => {
+                self.pb.progress_ms = self.pb.position();
+                self.pb.progress_at = Some(Instant::now());
+                self.pb.is_playing = false;
+                self.poll_soon();
+            }
+            EngineEvent::Unavailable | EngineEvent::SessionLost | EngineEvent::Failed { .. } | EngineEvent::Output(_) | EngineEvent::Dj { .. } | EngineEvent::Upcoming(_) => {}
             EngineEvent::Volume(v) => {
                 if !self.pb.volume_dragging {
                     self.pb.volume = v as f32 / u16::MAX as f32;

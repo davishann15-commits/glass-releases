@@ -121,7 +121,7 @@ call (they never unwind into Swift).
 ### Build
 
 `ios/scripts/build-core.sh [sim|device|all] [debug|release]`: `cargo build --locked` for
-`aarch64-apple-ios(-sim)` (iOS 26.0 deployment target), UniFFI bindings from the built
+`aarch64-apple-ios(-sim)` (iOS 17.0 deployment target; BUILD.md lists what stands in before iOS 18 and 26), UniFFI bindings from the built
 library, the C header + module map in `ios/build/headers` (`SWIFT_INCLUDE_PATHS`). Xcode's
 "Build Rust core" phase runs it first for the platform and configuration being built and
 it copies `libglass_core.a` into `$(BUILT_PRODUCTS_DIR)`, declared as the phase's output;

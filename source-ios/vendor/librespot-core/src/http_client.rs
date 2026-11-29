@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -40,15 +41,55 @@ pub const RATE_LIMIT_INTERVAL: Duration = Duration::from_secs(30);
 pub const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(10);
 pub const RATE_LIMIT_CALLS_PER_INTERVAL: u32 = 300;
 
+// Glass: time limits. Upstream has none anywhere: a request on a connection that died
+// without a word (the network changed, the computer slept, a phone left Wi-Fi) waited
+// for as long as TCP did, which is minutes. Connect's loop sends its state with such
+// requests and does nothing else meanwhile: no play, pause or skip, and no next song
+// when one ended.
+/// To reach the server (per address tried).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// From sending a request to the start of its answer.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+/// For the rest of an answer that `request_body` reads whole.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Glass: the TCP side of every connection: a limit on connecting, and keepalive probes
+/// so a connection whose other end is gone is closed in about 30 s rather than left to
+/// hang with a request on it (which also covers the audio streams, whose requests
+/// `request_stream` hands out without a limit of their own).
+fn glass_tcp() -> HttpConnector {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    http.set_keepalive(Some(Duration::from_secs(15)));
+    http.set_keepalive_interval(Some(Duration::from_secs(5)));
+    http.set_keepalive_retries(Some(3));
+    // Sent but never acknowledged (keepalive only probes an idle connection).
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    http.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+    http
+}
+
+/// Glass: `fut`'s answer, or `HttpClientError::Timeout` once `limit` has passed.
+async fn within<T>(limit: Duration, fut: impl Future<Output = T>) -> Result<T, Error> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .map_err(|_| HttpClientError::Timeout.into())
+}
+
 #[derive(Debug, Error)]
 pub enum HttpClientError {
     #[error("Response status code: {0}")]
     StatusCode(hyper::StatusCode),
+    /// Glass: no answer within `RESPONSE_TIMEOUT`, or not all of it within `BODY_TIMEOUT`.
+    #[error("No answer in time")]
+    Timeout,
 }
 
 impl From<HttpClientError> for Error {
     fn from(err: HttpClientError) -> Self {
         match err {
+            HttpClientError::Timeout => Error::deadline_exceeded(err),
             HttpClientError::StatusCode(code) => {
                 // not exhaustive, but what reasonably could be expected
                 match code {
@@ -153,11 +194,13 @@ impl HttpClient {
             let tls = HttpsConnectorBuilder::new().with_native_roots()?;
             #[cfg(feature = "rustls-tls-webpki-roots")]
             let tls = HttpsConnectorBuilder::new().with_webpki_roots();
-            tls.https_or_http().enable_http1().enable_http2().build()
+            // Glass: on `glass_tcp`.
+            tls.https_or_http().enable_http1().enable_http2().wrap_connector(glass_tcp())
         };
 
+        // Glass: on `glass_tcp`.
         #[cfg(all(feature = "native-tls", not(feature = "__rustls")))]
-        let https_connector = HttpsConnector::new();
+        let https_connector = HttpsConnector::new_with_connector(glass_tcp());
 
         // When not using a proxy a dummy proxy is configured that will not intercept any traffic.
         // This prevents needing to carry the Client Connector generics through the whole project
@@ -202,7 +245,8 @@ impl HttpClient {
             *req.headers_mut() = parts.headers.clone();
 
             let request = self.request_fut(req)?;
-            let response = request.await;
+            // Glass: the answer starts in time, or the request has failed.
+            let response = within(RESPONSE_TIMEOUT, request).await?;
 
             if let Ok(response) = &response {
                 let code = response.status();
@@ -230,7 +274,9 @@ impl HttpClient {
 
     pub async fn request_body(&self, req: Request<Bytes>) -> Result<Bytes, Error> {
         let response = self.request(req).await?;
-        Ok(response.into_body().collect().await?.to_bytes())
+        // Glass: and so does the rest of it.
+        let body = within(BODY_TIMEOUT, response.into_body().collect()).await?;
+        Ok(body?.to_bytes())
     }
 
     pub fn request_stream(&self, req: Request<Bytes>) -> Result<IntoStream<ResponseFuture>, Error> {
@@ -307,5 +353,55 @@ impl HttpClient {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+    use crate::error::ErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn get(port: u16) -> Request<Bytes> {
+        Request::builder()
+            .uri(format!("http://127.0.0.1:{port}/"))
+            .body(Bytes::new())
+            .unwrap()
+    }
+
+    /// Glass: a server that takes the request and never answers (what a connection
+    /// that died without a word looks like) ends the request with "no answer in
+    /// time", not never; one that answers still works over the same connector.
+    #[tokio::test]
+    async fn a_request_nobody_answers_ends() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let answering = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_port = answering.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                held.push(socket);
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = answering.accept().await {
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let client = HttpClient::new(None);
+        let started = Instant::now();
+        let stalled = within(Duration::from_millis(300), client.request_fut(get(silent_port)).unwrap()).await;
+        let e = stalled.err().expect("no answer is an error");
+        assert_eq!(e.kind, ErrorKind::DeadlineExceeded, "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let body = client.request_body(get(answering_port)).await.expect("an answer");
+        assert_eq!(&body[..], b"ok");
     }
 }

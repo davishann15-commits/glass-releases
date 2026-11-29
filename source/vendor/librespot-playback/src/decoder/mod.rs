@@ -16,6 +16,11 @@ pub enum DecoderError {
     PassthroughDecoder(String),
     #[error("Symphonia Decoder Error: {0}")]
     SymphoniaDecoder(String),
+    /// Glass: the stream couldn't be read (the network stalled or dropped), as
+    /// opposed to the data being bad. The player tries again from where it was
+    /// instead of skipping to the next song.
+    #[error("Stream Read Error: {0}")]
+    Read(String),
 }
 
 pub type DecoderResult<T> = Result<T, DecoderError>;

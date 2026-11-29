@@ -247,6 +247,12 @@ impl SymphoniaDecoder {
     }
 }
 
+/// Glass: what librespot's streamed file reports when the data didn't arrive in time
+/// (`TimedOut`) or its download task has ended (`BrokenPipe`). Files on disk never do.
+fn is_stream_stall(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe)
+}
+
 impl AudioDecoder for SymphoniaDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
         // "Saturate" the position_ms to the duration of the track if it exceeds it.
@@ -287,6 +293,10 @@ impl AudioDecoder for SymphoniaDecoder {
                 Err(Error::IoError(err)) => {
                     if err.kind() == io::ErrorKind::UnexpectedEof {
                         return Ok(None);
+                    } else if is_stream_stall(&err) {
+                        // Glass: the download stalled or its connection went; not the
+                        // song's fault (see `DecoderError::Read`).
+                        return Err(DecoderError::Read(err.to_string()));
                     } else {
                         return Err(DecoderError::SymphoniaDecoder(err.to_string()));
                     }
@@ -341,6 +351,14 @@ impl AudioDecoder for SymphoniaDecoder {
 #[cfg(test)]
 mod glass_tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_download_is_not_a_bad_file() {
+        assert!(is_stream_stall(&io::Error::new(io::ErrorKind::TimedOut, "wait timeout exceeded")));
+        assert!(is_stream_stall(&io::Error::new(io::ErrorKind::BrokenPipe, "channel closed")));
+        assert!(!is_stream_stall(&io::Error::new(io::ErrorKind::InvalidData, "bad page")));
+        assert!(!is_stream_stall(&io::Error::new(io::ErrorKind::NotFound, "no such file")));
+    }
 
     #[test]
     fn mono_and_surround_become_stereo() {

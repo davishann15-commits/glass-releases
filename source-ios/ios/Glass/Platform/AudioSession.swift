@@ -71,16 +71,24 @@ final class SystemAudio {
 
     private var release: Task<Void, Never>?
     private var reconnect: UIBackgroundTaskIdentifier = .invalid
+    /// iOS ended the time it gave for this reconnect: not asked for again until the
+    /// next one. (What was playing can wait minutes for the network to come back; the
+    /// core carries on with it when Glass next runs, if that's soon enough.)
+    private var reconnectTimeUp = false
 
     /// While playback here waits for a new engine (its connection died, e.g. after a
     /// long time in the background), Glass asks iOS for time: with nothing playing,
     /// iOS would suspend it before it reconnects and carries on.
     func keepAwake(reconnecting: Bool) {
-        if reconnecting, reconnect == .invalid {
+        if reconnecting, reconnect == .invalid, !reconnectTimeUp {
             reconnect = UIApplication.shared.beginBackgroundTask(withName: "Reconnect playback") { [weak self] in
-                MainActor.assumeIsolated { self?.endReconnect() }
+                MainActor.assumeIsolated {
+                    self?.reconnectTimeUp = true
+                    self?.endReconnect()
+                }
             }
         } else if !reconnecting {
+            reconnectTimeUp = false
             endReconnect()
         }
     }

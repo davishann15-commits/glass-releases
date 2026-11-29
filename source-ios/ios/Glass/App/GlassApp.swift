@@ -44,7 +44,7 @@ struct GlassApp: App {
             store.core.debugAssistantMock(base: a[i + 1])
         }
         if a.contains("-probeTranslate") {
-            Task.detached { await TranslateProbe.run() }
+            if #available(iOS 26.0, *) { Task.detached { await TranslateProbe.run() } }
         }
         if a.contains("-probeHashes") {
             let core = store.core

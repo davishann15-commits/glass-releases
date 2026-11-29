@@ -1244,7 +1244,7 @@ impl MobileApp {
         self.dj_cancel();
         self.stop_local();
         if self.pb.device.is_none() && self.engine_starting() {
-            self.pending_play = Some(crate::app::PendingPlay { body, shuffle, quiet: true });
+            self.pending_play = Some(crate::app::PendingPlay::asked(body, shuffle, true));
             self.pb.is_playing = true;
             return self.ai_done(Wrote::ok(format!("Playing {what}{how} on this device as soon as the player is ready.")), reply);
         }

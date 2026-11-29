@@ -3,7 +3,8 @@
 This is librespot-playback 0.8.0 from crates.io (MIT licensed, © the
 librespot contributors, https://github.com/librespot-org/librespot) with
 changes to how local files are played, faster pause and seek, an output that
-stops (no audio callbacks) while paused, and a tap for Glass's visualizer. `Cargo.toml` in the app
+stops (no audio callbacks) while paused, a tap for Glass's visualizer, and a
+player that tells a song it can't fetch right now from one that's unavailable. `Cargo.toml` in the app
 uses it via `[patch.crates-io]`; everything else in librespot is unchanged.
 
 Why: a Spotify playlist stores a local song only as
@@ -56,6 +57,32 @@ Changes (all marked `Glass` in the source):
   i32, f64) when the device offers it: ALSA lists 8-bit formats first.
 - `src/tap.rs` — each block's buffer is allocated on the player thread, so
   the audio thread doesn't allocate.
+- `src/player.rs`, `src/decoder/{mod,symphonia_decoder}.rs` — "couldn't fetch
+  it right now" is not "unavailable". Upstream reports every load that fails
+  as `PlayerEvent::Unavailable`, and Connect then marks the song unavailable
+  for as long as it runs and skips to the next: one network blip, or a
+  connection that had died without the session knowing yet (audio keys come
+  over it, and wait 1.5 s for an answer), skipped through the queue marking
+  every song on the way, and those songs stayed unplayable until the app was
+  restarted. A read of the playing stream that timed out skipped the rest of
+  the song the same way.
+  - `LoadError`: `Unavailable` (Spotify doesn't offer it to this account, no
+    format, a key Spotify refuses, a local file that isn't here) or `Failed`
+    (a request that failed for any other reason, a key that got no answer, a
+    stream that couldn't be read). Only `Unavailable` is reported as before.
+  - A load that failed is tried again for up to 6 s (`LOAD_RETRY_FOR`) while
+    it keeps failing at once, and an audio key that got no answer is asked for
+    three times. After that: the new `PlayerEvent::Failed` (with the
+    position), which Connect leaves alone. A preload that failed says nothing;
+    the song is loaded when its turn comes.
+  - A cached file isn't deleted because its key didn't come (upstream took
+    "can't be read" for a bad file: a downloaded song lost its file).
+  - `DecoderError::Read`: the stream stalled or dropped (as opposed to bad
+    data). The player seeks to where the song is, which asks for the missing
+    part again, and reads on; if that fails too the song is paused there and
+    `PlayerEvent::Failed` says where.
+  - A player that's dropped lets go of what it was loading first, so its
+    loader stops trying.
 
 Tests: `cargo test -p librespot-playback --lib -- local_file glass` (and
 `GLASS_TEST_AUDIO=/path/to/song.m4a` to decode a real file).

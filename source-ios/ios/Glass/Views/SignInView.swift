@@ -47,6 +47,19 @@ struct SignInView: View {
     }
 }
 
+extension WebAuthenticationSession {
+    /// The web sign-in sheet for `url`, closed by a redirect to `scheme://…`. (The call
+    /// that takes a `callback:` needs iOS 17.4; before that it's the one with the
+    /// scheme's name, which does the same for a custom scheme.)
+    @discardableResult
+    func signIn(at url: URL, scheme: String, browser: BrowserSession) async throws -> URL {
+        if #available(iOS 17.4, *) {
+            return try await authenticate(using: url, callback: .customScheme(scheme), preferredBrowserSession: browser, additionalHeaderFields: [:])
+        }
+        return try await authenticate(using: url, callbackURLScheme: scheme, preferredBrowserSession: browser)
+    }
+}
+
 /// Presents Spotify's sign-in page in the system's web sign-in sheet when the core
 /// asks (it's already listening for the redirect). The sheet closes when the core
 /// answers Spotify's redirect with `glass-ios://spotify-signed-in`; cancelling it
@@ -63,7 +76,7 @@ struct SignInSession: View {
                     // Shared: an existing Spotify login in Safari carries over (one tap). The
                     // debug flag `-ephemeralSignIn` uses a private session (no system prompt).
                     let ephemeral = ProcessInfo.processInfo.arguments.contains("-ephemeralSignIn")
-                    _ = try await session.authenticate(using: url, callback: .customScheme(req.callbackScheme), preferredBrowserSession: ephemeral ? .ephemeral : .shared, additionalHeaderFields: [:])
+                    _ = try await session.signIn(at: url, scheme: req.callbackScheme, browser: ephemeral ? .ephemeral : .shared)
                 } catch {
                     // Cancelled by the user (or the sheet failed): stop waiting.
                     if store.account.phase == .signingIn { store.core.cancelSignIn() }

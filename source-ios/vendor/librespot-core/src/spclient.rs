@@ -445,6 +445,8 @@ impl SpClient {
         options: &RequestOptions,
     ) -> SpClientResult {
         let mut tries: usize = 0;
+        // Glass: requests that got no answer in time (see `http_client`).
+        let mut timeouts: usize = 0;
         let mut last_response;
 
         let body = body.unwrap_or_default();
@@ -524,6 +526,15 @@ impl SpClient {
             // is retained when max_tries == 1. Leave it up to the caller when to flush.
             if let RequestStrategy::TryTimes(max_tries) = self.lock(|inner| inner.strategy) {
                 if tries >= max_tries {
+                    break;
+                }
+            }
+
+            // Glass: one that got no answer in time is asked once more, not ten times
+            // (each try waits out the whole limit, and whoever asked is waiting too).
+            if matches!(&last_response, Err(e) if e.kind == ErrorKind::DeadlineExceeded) {
+                timeouts += 1;
+                if timeouts >= 2 {
                     break;
                 }
             }

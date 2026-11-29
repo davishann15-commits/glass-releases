@@ -25,13 +25,13 @@ use crate::{
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
     convert::Converter,
     core::{Error, Session, SpotifyId, SpotifyUri, util::SeqGenerator},
-    decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
+    decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, DecoderError, SymphoniaDecoder},
     local_file::{LocalFileLookup, create_local_file_lookup},
     metadata::audio::{AudioFileFormat, AudioFiles, AudioItem},
     mixer::VolumeGetter,
 };
 use futures_util::{
-    StreamExt, TryFutureExt, future, future::FusedFuture,
+    FutureExt, StreamExt, future, future::FusedFuture,
     stream::futures_unordered::FuturesUnordered,
 };
 use librespot_metadata::{audio::UniqueFields, track::Tracks};
@@ -53,6 +53,40 @@ const SPOTIFY_OGG_HEADER_END: u64 = 0xa7;
 const LOAD_HANDLES_POISON_MSG: &str = "load handles mutex should not be poisoned";
 
 pub type PlayerResult = Result<(), Error>;
+
+/// Glass: why a song didn't load.
+///
+/// `Unavailable`: Spotify doesn't offer it to this account, or it's a local file this
+/// device doesn't have. Connect skips it, and remembers that for as long as it runs.
+///
+/// `Failed`: it couldn't be fetched just now (the network, Spotify's servers, a dead
+/// connection). Upstream called that "unavailable" too, so one network blip marked
+/// every song it touched as unplayable until the app was restarted, and skipped through
+/// the queue. Now it's tried again, and then reported as `PlayerEvent::Failed`, which
+/// says nothing about the song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadError {
+    Unavailable,
+    Failed,
+}
+
+impl LoadError {
+    /// A request to Spotify that failed: only the answers that say "there's no such
+    /// thing" or "not for you" are about the song.
+    fn from_request(e: &Error) -> Self {
+        use crate::core::error::ErrorKind::*;
+        match e.kind {
+            NotFound | PermissionDenied | InvalidArgument | Unimplemented | OutOfRange | AlreadyExists => Self::Unavailable,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Glass: how long a load that keeps failing at once is tried again before the app hears
+/// of it. (One that fails slowly has already taken longer than a blip.)
+const LOAD_RETRY_FOR: Duration = Duration::from_secs(6);
+/// Glass: how often an audio key that got no answer is asked for (1.5 s each).
+const KEY_TRIES: usize = 3;
 
 pub struct Player {
     commands: Option<mpsc::UnboundedSender<PlayerCommand>>,
@@ -95,6 +129,9 @@ struct PlayerInternal {
     last_progress_update: Instant,
 
     local_file_lookup: Arc<LocalFileLookup>,
+
+    /// Glass: reads of the playing stream that failed in a row (see `DecoderError::Read`).
+    read_failures: u8,
 }
 
 static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -195,6 +232,15 @@ pub enum PlayerEvent {
     Unavailable {
         play_request_id: u64,
         track_id: SpotifyUri,
+    },
+    // Glass: the track couldn't be fetched (the network or Spotify's servers, not the
+    // track itself; see `LoadError`), at this position: while loading, or while
+    // playing (it's paused there). Connect leaves it alone: the app reconnects and
+    // carries on from there.
+    Failed {
+        play_request_id: u64,
+        track_id: SpotifyUri,
+        position_ms: u32,
     },
     // The mixer volume was set to a new level.
     VolumeChanged {
@@ -510,6 +556,7 @@ impl Player {
                 last_progress_update: Instant::now(),
 
                 local_file_lookup: Arc::new(local_file_lookup),
+                read_failures: 0,
             };
 
             // While PlayerInternal is written as a future, it still contains blocking code.
@@ -677,7 +724,7 @@ enum PlayerPreload {
     None,
     Loading {
         track_id: SpotifyUri,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, LoadError>> + Send>>,
     },
     Ready {
         track_id: SpotifyUri,
@@ -693,7 +740,9 @@ enum PlayerState {
         track_id: SpotifyUri,
         play_request_id: u64,
         start_playback: bool,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        // Glass: where it's to start, for `PlayerEvent::Failed`.
+        position_ms: u32,
+        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, LoadError>> + Send>>,
     },
     Paused {
         track_id: SpotifyUri,
@@ -955,19 +1004,23 @@ impl PlayerTrackLoader {
         Some(data_rate.ceil() as usize)
     }
 
+    // Glass: says why a load failed (see `LoadError`).
     async fn load_track(
         &self,
         track_uri: SpotifyUri,
         position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    ) -> Result<PlayerLoadedTrackData, LoadError> {
         match track_uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => {
                 self.load_remote_track(track_uri, position_ms).await
             }
-            SpotifyUri::Local { .. } => self.load_local_track(track_uri, position_ms).await,
+            SpotifyUri::Local { .. } => self
+                .load_local_track(track_uri, position_ms)
+                .await
+                .ok_or(LoadError::Unavailable),
             _ => {
                 error!("Cannot handle load of track with URI: <{track_uri}>",);
-                None
+                Err(LoadError::Unavailable)
             }
         }
     }
@@ -976,14 +1029,19 @@ impl PlayerTrackLoader {
         &self,
         track_uri: SpotifyUri,
         position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    ) -> Result<PlayerLoadedTrackData, LoadError> {
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
             Err(_) => {
                 warn!("<{track_uri}> could not be converted to a base62 ID");
-                return None;
+                return Err(LoadError::Unavailable);
             }
         };
+
+        // Glass: nothing can be fetched on a session that has ended.
+        if self.session.is_invalid() {
+            return Err(LoadError::Failed);
+        }
 
         let audio_item = match AudioItem::get_file(&self.session, track_uri).await {
             Ok(audio) => match self.find_available_alternative(audio).await {
@@ -993,12 +1051,12 @@ impl PlayerTrackLoader {
                         "spotify:track:<{}> is not available",
                         track_id.to_base62().unwrap_or_default()
                     );
-                    return None;
+                    return Err(LoadError::Unavailable);
                 }
             },
             Err(e) => {
                 error!("Unable to load audio item: {e:?}");
-                return None;
+                return Err(LoadError::from_request(&e));
             }
         };
 
@@ -1051,11 +1109,13 @@ impl PlayerTrackLoader {
                         "<{}> is not available in any supported format",
                         audio_item.name
                     );
-                    return None;
+                    return Err(LoadError::Unavailable);
                 }
             };
 
-        let bytes_per_second = self.stream_data_rate(format)?;
+        let bytes_per_second = self
+            .stream_data_rate(format)
+            .ok_or(LoadError::Unavailable)?;
 
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
@@ -1066,24 +1126,51 @@ impl PlayerTrackLoader {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
-                    return None;
+                    return Err(LoadError::from_request(&e));
                 }
             };
 
             let is_cached = encrypted_file.is_cached();
 
-            let stream_loader_controller = encrypted_file.get_stream_loader_controller().ok()?;
+            let stream_loader_controller = encrypted_file
+                .get_stream_loader_controller()
+                .map_err(|_| LoadError::Failed)?;
 
             // Not all audio files are encrypted. If we can't get a key, try loading the track
             // without decryption. If the file was encrypted after all, the decoder will fail
             // parsing and bail out, so we should be safe from outputting ear-piercing noise.
-            let key = match self.session.audio_key().request(track_id, file_id).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    warn!("Unable to load key, continuing without decryption: {e}");
-                    None
+            //
+            // Glass: that's for a key Spotify refuses. One that gets no answer (it comes
+            // over the session's own connection, which may be slow, or dead without the
+            // session knowing yet) is asked for again; if it still doesn't come the song
+            // can't be read for now, which isn't the song's fault (`LoadError::Failed`).
+            let mut key = None;
+            let mut no_answer = false;
+            for attempt in 1..=KEY_TRIES {
+                match self.session.audio_key().request(track_id, file_id).await {
+                    Ok(k) => {
+                        key = Some(k);
+                        no_answer = false;
+                        break;
+                    }
+                    Err(e) if e.kind == crate::core::error::ErrorKind::Aborted => {
+                        warn!("No audio key ({attempt}/{KEY_TRIES}): {e}");
+                        no_answer = true;
+                        if self.session.is_invalid() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Unable to load key, continuing without decryption: {e}");
+                        no_answer = false;
+                        break;
+                    }
                 }
-            };
+            }
+            // (A session that ended meanwhile answers nothing either, whatever the
+            // error called it.)
+            let no_answer = no_answer || (key.is_none() && self.session.is_invalid());
+            let refused = key.is_none() && !no_answer;
 
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
 
@@ -1105,7 +1192,7 @@ impl PlayerTrackLoader {
                 Ok(audio_file) => audio_file,
                 Err(e) => {
                     error!("PlayerTrackLoader::load_track error opening subfile: {e}");
-                    return None;
+                    return Err(LoadError::Failed);
                 }
             };
 
@@ -1142,6 +1229,13 @@ impl PlayerTrackLoader {
 
             let mut decoder = match decoder_type {
                 Ok(decoder) => decoder,
+                // Glass: without its key the file can't be read, cached or not. (Upstream
+                // took a cached file that didn't read for a bad one and deleted it: a
+                // key that didn't come cost a downloaded song its file.)
+                Err(e) if no_answer => {
+                    error!("Unable to read audio file without its key: {e}");
+                    return Err(LoadError::Failed);
+                }
                 Err(e) if is_cached => {
                     warn!("Unable to read cached audio file: {e}. Trying to download it.");
 
@@ -1149,12 +1243,12 @@ impl PlayerTrackLoader {
                         Some(cache) => {
                             if cache.remove_file(file_id).is_err() {
                                 error!("Error removing file from cache");
-                                return None;
+                                return Err(LoadError::Failed);
                             }
                         }
                         None => {
                             error!("If the audio file is cached, a cache should exist");
-                            return None;
+                            return Err(LoadError::Failed);
                         }
                     }
 
@@ -1163,7 +1257,13 @@ impl PlayerTrackLoader {
                 }
                 Err(e) => {
                     error!("Unable to read audio file: {e}");
-                    return None;
+                    // Glass: a file Spotify gave no key for stays unreadable; with its
+                    // key, what failed was reading the start of the stream.
+                    return Err(if refused {
+                        LoadError::Unavailable
+                    } else {
+                        LoadError::Failed
+                    });
                 }
             };
 
@@ -1190,7 +1290,7 @@ impl PlayerTrackLoader {
                     error!(
                         "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
                     );
-                    return None;
+                    return Err(LoadError::Failed);
                 }
             };
 
@@ -1201,7 +1301,7 @@ impl PlayerTrackLoader {
 
             info!("<{}> ({} ms) loaded", audio_item.name, duration_ms);
 
-            return Some(PlayerLoadedTrackData {
+            return Ok(PlayerLoadedTrackData {
                 decoder,
                 normalisation_data,
                 stream_loader_controller,
@@ -1353,6 +1453,7 @@ impl Future for PlayerInternal {
                 ref track_id,
                 start_playback,
                 play_request_id,
+                position_ms,
             } = self.state
             {
                 // The loader may be terminated if we are trying to load the same track
@@ -1373,13 +1474,22 @@ impl Future for PlayerInternal {
                                 exit(1);
                             }
                         }
-                        Poll::Ready(Err(e)) => {
+                        Poll::Ready(Err(LoadError::Unavailable)) => {
                             error!(
-                                "Skipping to next track, unable to load track <{track_id:?}>: {e:?}"
+                                "Skipping to next track, unable to load track <{track_id:?}>"
                             );
                             self.send_event(PlayerEvent::Unavailable {
                                 track_id,
                                 play_request_id,
+                            })
+                        }
+                        // Glass: nothing wrong with the track (see `LoadError`).
+                        Poll::Ready(Err(LoadError::Failed)) => {
+                            error!("Unable to load track <{track_id:?}> for now");
+                            self.send_event(PlayerEvent::Failed {
+                                track_id,
+                                play_request_id,
+                                position_ms,
                             })
                         }
                         Poll::Pending => (),
@@ -1404,21 +1514,25 @@ impl Future for PlayerInternal {
                             loaded_track: Box::new(loaded_track),
                         };
                     }
-                    Poll::Ready(Err(_)) => {
-                        debug!("Unable to preload {track_id:?}");
+                    Poll::Ready(Err(e)) => {
+                        debug!("Unable to preload {track_id:?}: {e:?}");
                         self.preload = PlayerPreload::None;
                         // Let Spirc know that the track was unavailable.
-                        if let PlayerState::Playing {
-                            play_request_id, ..
-                        }
-                        | PlayerState::Paused {
-                            play_request_id, ..
-                        } = self.state
-                        {
-                            self.send_event(PlayerEvent::Unavailable {
-                                track_id,
-                                play_request_id,
-                            });
+                        // Glass: when it is. One that only failed for now is loaded
+                        // again when its turn comes.
+                        if e == LoadError::Unavailable {
+                            if let PlayerState::Playing {
+                                play_request_id, ..
+                            }
+                            | PlayerState::Paused {
+                                play_request_id, ..
+                            } = self.state
+                            {
+                                self.send_event(PlayerEvent::Unavailable {
+                                    track_id,
+                                    play_request_id,
+                                });
+                            }
                         }
                     }
                     Poll::Pending => (),
@@ -1427,6 +1541,7 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+                let read_failures = self.read_failures;
 
                 if let PlayerState::Playing {
                     ref track_id,
@@ -1533,7 +1648,32 @@ impl Future for PlayerInternal {
                                 }
                             }
 
+                            self.read_failures = 0;
                             self.handle_packet(result, normalisation_factor);
+                        }
+                        // Glass: the download stalled or dropped (upstream skipped to
+                        // the next song). The song is read again from where it is,
+                        // which asks for the missing part anew; if that fails too it
+                        // waits there, paused, and the app hears (`PlayerEvent::Failed`).
+                        Err(DecoderError::Read(e)) => {
+                            let position_ms = *stream_position_ms;
+                            let again = read_failures == 0 && {
+                                warn!("The stream of <{track_id:?}> stalled at {position_ms} ms ({e}); reading it again");
+                                decoder.seek(position_ms).is_ok()
+                            };
+                            if again {
+                                self.read_failures = 1;
+                            } else {
+                                error!("Lost the stream of <{track_id:?}> at {position_ms} ms: {e}");
+                                self.read_failures = 0;
+                                self.state.playing_to_paused();
+                                self.ensure_sink_paused();
+                                self.send_event(PlayerEvent::Failed {
+                                    track_id,
+                                    play_request_id,
+                                    position_ms,
+                                })
+                            }
                         }
                         Err(e) => {
                             error!(
@@ -2177,6 +2317,7 @@ impl PlayerInternal {
             track_id,
             play_request_id,
             start_playback: play,
+            position_ms,
             loader,
         };
 
@@ -2420,7 +2561,7 @@ impl PlayerInternal {
         &mut self,
         spotify_uri: SpotifyUri,
         position_ms: u32,
-    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
+    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, LoadError>> + Send + 'static {
         // This method creates a future that returns the loaded stream and associated info.
         // Ideally all work should be done using asynchronous code. However, seek() on the
         // audio stream is implemented in a blocking fashion. Thus, we can't turn it into future
@@ -2439,10 +2580,26 @@ impl PlayerInternal {
         let handle = tokio::runtime::Handle::current();
 
         let load_handle = thread::spawn(move || {
-            let data = handle.block_on(loader.load_track(spotify_uri, position_ms));
-            if let Some(data) = data {
-                let _ = result_tx.send(data);
-            }
+            // Glass: the result says why when it failed, and a load that failed for now
+            // is tried again for a few seconds (a network blip between two songs
+            // shouldn't be heard), unless nobody waits for it any more.
+            let data = handle.block_on(async {
+                let started = Instant::now();
+                loop {
+                    match loader.load_track(spotify_uri.clone(), position_ms).await {
+                        Err(LoadError::Failed)
+                            if started.elapsed() < LOAD_RETRY_FOR
+                                && !loader.session.is_invalid()
+                                && !result_tx.is_closed() =>
+                        {
+                            warn!("Couldn't load <{spotify_uri}> just now; trying again");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        result => break result,
+                    }
+                }
+            });
+            let _ = result_tx.send(data);
 
             let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
             load_handles.remove(&thread::current().id());
@@ -2451,7 +2608,8 @@ impl PlayerInternal {
         let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
         load_handles.insert(load_handle.thread().id(), load_handle);
 
-        result_rx.map_err(|_| ())
+        // Glass: a loader that went away without an answer failed for now.
+        result_rx.map(|r| r.unwrap_or(Err(LoadError::Failed)))
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -2480,6 +2638,11 @@ impl PlayerInternal {
 impl Drop for PlayerInternal {
     fn drop(&mut self) {
         debug!("drop PlayerInternal[{}]", self.player_id);
+
+        // Glass: nobody waits for what's still loading (its loader stops trying, see
+        // `load_track`).
+        self.state = PlayerState::Stopped;
+        self.preload = PlayerPreload::None;
 
         let handles: Vec<thread::JoinHandle<()>> = {
             // waiting for the thread while holding the mutex would result in a deadlock

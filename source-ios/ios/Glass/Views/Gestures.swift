@@ -152,7 +152,7 @@ struct SwipeToQueue: ViewModifier {
                 // A UIKit pan that starts only for a sideways drag the allowed way: a
                 // rightward drag on a page is left to the system's swipe-back (a SwiftUI
                 // drag gesture would take it), and vertical ones to the scroll view.
-                .gesture(QueuePan(ways: ways) { w, done in
+                .modifier(QueuePanGesture(ways: ways) { w, done in
                     if !done {
                         SwipeGuard.hold()
                         let x = abs(w)
@@ -177,9 +177,52 @@ struct SwipeToQueue: ViewModifier {
     }
 }
 
+/// `QueuePan` where SwiftUI takes UIKit's gesture recognizers (iOS 18); before that,
+/// `QueueDrag`.
+private struct QueuePanGesture: ViewModifier {
+    let ways: Set<QueueSwipe>
+    let moved: (CGFloat, Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.gesture(QueuePan(ways: ways, moved: moved))
+        } else {
+            content.modifier(QueueDrag(ways: ways, moved: moved))
+        }
+    }
+}
+
+/// The same as `QueuePan` with SwiftUI's own drag, for iOS 17: alongside the other
+/// gestures (so scrolling and the swipe back go on working), and taken only when it
+/// starts mostly sideways in one of `ways`.
+private struct QueueDrag: ViewModifier {
+    let ways: Set<QueueSwipe>
+    let moved: (CGFloat, Bool) -> Void
+    /// Whether this drag is a swipe to queue, decided when it starts.
+    @State private var taken: Bool?
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(
+            DragGesture(minimumDistance: 16)
+                .onChanged { v in
+                    let w = v.translation.width
+                    if taken == nil {
+                        taken = abs(w) > abs(v.translation.height) * 1.6 && (w < 0 ? ways.contains(.left) : ways.contains(.right))
+                    }
+                    if taken == true { moved(w, false) }
+                }
+                .onEnded { v in
+                    if taken == true { moved(v.translation.width, true) }
+                    taken = nil
+                }
+        )
+    }
+}
+
 /// The pan behind `SwipeToQueue`: `moved(translation, ended)` as the finger goes and
 /// when it lets go (or the pan is cancelled). It begins only for a mostly sideways
 /// drag in one of `ways`.
+@available(iOS 18.0, *)
 struct QueuePan: UIGestureRecognizerRepresentable {
     let ways: Set<QueueSwipe>
     let moved: (CGFloat, Bool) -> Void

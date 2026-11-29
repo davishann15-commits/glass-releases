@@ -7,8 +7,8 @@ A Spotify player for the Mac and iPhone that looks like a terminal window made o
 **[Download the latest version](https://github.com/davishann15-commits/glass-releases/releases/latest)**<br>
 macOS 12 or later, Apple silicon or Intel. Playback needs Spotify Premium.
 
-**[Get Glass for iPhone](https://github.com/davishann15-commits/glass-releases/releases/tag/ios-v1.0.0-beta.23)** (new)<br>
-iOS 26 or later, iPhone and iPad, installed with SideStore, AltStore, Sideloadly or TrollStore.
+**[Get Glass for iPhone](https://github.com/davishann15-commits/glass-releases/releases/tag/ios-v1.0.0-beta.24)** (new)<br>
+iOS 17 or later, iPhone and iPad, installed with SideStore, AltStore, Sideloadly or TrollStore.
 
 **[Get Glass for Arch Linux](https://github.com/davishann15-commits/glass-releases/releases/tag/arch-v1.0.0-beta.23)** (new)<br>
 A pacman package for x86_64, Wayland or X11; the PKGBUILD builds it anywhere else.
@@ -73,11 +73,10 @@ once you've signed in to it.
 
 ## Build from source
 
-The [`source/`](source/) folder contains the Glass **1.0.0-beta.23** source code and what's
-new since the Mac release: word-by-word lyrics and the theme panel's album tab.
-The Arch Linux package already has them; the Mac app gets them in its next
-release. The source was published from development commit
-`c0909fd1036517ddad35c0d58260e16975cf0db6`.
+The [`source/`](source/) folder contains the Glass **1.0.0-beta.24** source code,
+the version the Mac app updates itself to. (The Arch Linux package is still
+1.0.0-beta.23, built from an earlier copy of this folder.) The source was
+published from development commit `084b010b9373990cbc902fc6107c3125b0ebd783`.
 
 Install stable Rust with [rustup](https://rustup.rs). On macOS, also install
 Apple's command-line developer tools (`xcode-select --install`), Autoconf,
@@ -117,7 +116,7 @@ and Control Center, swipes, and putting your own music into Apple Music.
 ### Install on iPhone
 
 Glass isn't on the App Store, so it's installed as an `.ipa`. Download
-`Glass-1.0.0-beta.23.ipa` from the [iPhone release](https://github.com/davishann15-commits/glass-releases/releases/tag/ios-v1.0.0-beta.23), then use one of these:
+`Glass-1.0.0-beta.24.ipa` from the [iPhone release](https://github.com/davishann15-commits/glass-releases/releases/tag/ios-v1.0.0-beta.24) (iOS 17 or later), then use one of these:
 
 - **SideStore** or **AltStore**: add the `.ipa` in the app. It's signed with your
   own Apple ID; with a free Apple ID it has to be refreshed every 7 days, which
@@ -267,8 +266,7 @@ Keychain. Playing music needs Spotify Premium.
 ### Build Glass for iPhone from source
 
 The [`source-ios/`](source-ios/) folder contains the source code of Glass for iPhone
-**1.0.0-beta.23** and what's new since the `.ipa`, such as word-by-word lyrics
-(development commit `c0909fd`). It's the whole tree: the iPhone app in `ios/` shares most of its code
+**1.0.0-beta.24** (development commit `084b010`). It's the whole tree: the iPhone app in `ios/` shares most of its code
 with the Mac app in `src/`. You need a Mac with Xcode 26, Rust with the iOS targets
 and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 

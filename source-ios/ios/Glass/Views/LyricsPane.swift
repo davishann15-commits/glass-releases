@@ -188,9 +188,7 @@ struct SyncedLyrics: View {
                     .padding(.horizontal, 4)
                 }
                 .scrollIndicators(.hidden)
-                .onScrollPhaseChange { _, phase in
-                    if phase == .interacting { manual = true }
-                }
+                .onScrolledByHand { manual = true }
                 .overlay(alignment: .bottom) {
                     if manual {
                         Button {
@@ -337,21 +335,30 @@ struct SungText: View {
 
     var body: some View {
         let look = Look.shared
-        let text = Self.text(tokens).font(font).foregroundStyle(.white)
         // Words still to come are dim, the word being sung lights up bright, and sung
         // words settle into the line's color a moment after they're sung.
         let bright = sungColor(highlight: look.lyricsHighlight, line: base, text: look.foreground)
-        TimelineView(.animation(minimumInterval: reduce ? 1.0 / 20 : nil, paused: !store.isPlaying && store.scrub == nil)) { ctx in
+        let waiting = base.opacity(0.4)
+        // iOS 17 has no text renderer: each piece is redrawn in its color (20 times a
+        // second is plenty for that), brightening in place.
+        let sweeps: Bool = if #available(iOS 18.0, *) { true } else { false }
+        TimelineView(.animation(minimumInterval: reduce || !sweeps ? 1.0 / 20 : nil, paused: !store.isPlaying && store.scrub == nil)) { ctx in
             let pos = lyricsPosition(store, m, at: ctx.date)
             let lit = tokens.map { t -> Color in
                 let settle = pos > t.endMs ? min(Double(pos - t.endMs) / 400, 1) : 0
-                return bright.mix(with: base, by: settle)
+                return bright.blend(with: base, by: settle)
             }
-            text.textRenderer(Sweep(progress: progress(tokens, pos), lit: lit, waiting: base.opacity(0.4), soft: reduce ? 0 : 0.45))
+            if #available(iOS 18.0, *) {
+                Self.text(tokens).font(font).foregroundStyle(.white)
+                    .textRenderer(Sweep(progress: progress(tokens, pos), lit: lit, waiting: waiting, soft: reduce ? 0 : 0.45))
+            } else {
+                Self.colored(tokens, progress: progress(tokens, pos), lit: lit, waiting: waiting).font(font)
+            }
         }
     }
 
     /// The pieces as one text, each tagged with its index for `Sweep`.
+    @available(iOS 18.0, *)
     static func text(_ tokens: [LyricToken]) -> Text {
         var out = Text("")
         for (k, t) in tokens.enumerated() {
@@ -359,6 +366,45 @@ struct SungText: View {
             out = Text("\(out)\(piece)")
         }
         return out
+    }
+
+    /// The pieces as one text, each in its own color: waiting, lit, or (while it's
+    /// sung) lit from the moment it starts and fully by its end, as `Sweep` draws
+    /// them with Reduce Motion. For iOS 17, which can't draw part of a word.
+    static func colored(_ tokens: [LyricToken], progress: [Double], lit: [Color], waiting: Color) -> Text {
+        var out = Text("")
+        for (k, t) in tokens.enumerated() {
+            let p = k < progress.count ? progress[k] : 0
+            let color = p <= 0 ? waiting : p >= 1 ? lit[k] : waiting.blend(with: lit[k], by: 0.6 + p * 0.4)
+            let piece = Text(t.text).foregroundStyle(color)
+            out = Text("\(out)\(piece)")
+        }
+        return out
+    }
+}
+
+extension Color {
+    /// `mix(with:by:)`, which iOS 17 doesn't have: there, a straight blend of the
+    /// two colors' parts in linear light.
+    func blend(with other: Color, by amount: Double) -> Color {
+        if #available(iOS 18.0, *) { return mix(with: other, by: amount) }
+        let (a, b) = (resolve(in: EnvironmentValues()), other.resolve(in: EnvironmentValues()))
+        let t = Float(min(max(amount, 0), 1))
+        return Color(Color.Resolved(colorSpace: .sRGBLinear, red: a.linearRed + (b.linearRed - a.linearRed) * t, green: a.linearGreen + (b.linearGreen - a.linearGreen) * t, blue: a.linearBlue + (b.linearBlue - a.linearBlue) * t, opacity: a.opacity + (b.opacity - a.opacity) * t))
+    }
+}
+
+private extension View {
+    /// `began` when the person starts scrolling by hand (iOS 18 says so; before that,
+    /// a drag alongside the scroll view's own).
+    @ViewBuilder func onScrolledByHand(_ began: @escaping () -> Void) -> some View {
+        if #available(iOS 18.0, *) {
+            onScrollPhaseChange { _, phase in
+                if phase == .interacting { began() }
+            }
+        } else {
+            simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in began() })
+        }
     }
 }
 
@@ -374,10 +420,11 @@ private func luminance(_ c: Color) -> Float {
 /// word being sung always shows (shared with the desktop's `sung_color`).
 func sungColor(highlight: Color, line: Color, text: Color) -> Color {
     let (h, c, t) = (luminance(highlight), luminance(line), luminance(text))
-    return (h - c) * (t >= c ? 1 : -1) > 0.12 ? highlight : line.mix(with: text, by: 0.7)
+    return (h - c) * (t >= c ? 1 : -1) > 0.12 ? highlight : line.blend(with: text, by: 0.7)
 }
 
 /// Which word or syllable a run of text is.
+@available(iOS 18.0, *)
 struct Piece: TextAttribute {
     let index: Int
 }
@@ -385,6 +432,7 @@ struct Piece: TextAttribute {
 /// Draws each piece in the waiting color with its sung share in its lit color,
 /// over a soft edge (`soft` × the line height wide) that runs the way the text
 /// reads; with `soft` 0 the piece brightens in place instead.
+@available(iOS 18.0, *)
 struct Sweep: TextRenderer {
     let progress: [Double]
     let lit: [Color]
@@ -465,7 +513,7 @@ struct TranslationNote: View {
     @GlassAccent private var accent
     @Environment(Store.self) private var store
     let t: TranslationModel
-    @State private var download: TranslationSession.Configuration?
+    @State private var download: LanguagePair?
 
     var body: some View {
         let look = Look.shared
@@ -494,17 +542,53 @@ struct TranslationNote: View {
             }
         }
         // The system's own sheet downloads the languages; then translate again.
-        .translationTask(download) { session in
-            do { try await session.prepareTranslation() } catch {}
-            await MainActor.run {
-                download = nil
-                store.core.retryTranslation()
-            }
-        }
+        .modifier(LanguageDownload(pair: $download) { store.core.retryTranslation() })
     }
 
     private func startDownload(_ pair: (source: String, target: String)) {
-        download = TranslationSession.Configuration(source: Locale.Language(identifier: pair.source), target: Locale.Language(identifier: pair.target))
+        download = LanguagePair(source: pair.source, target: pair.target)
+    }
+}
+
+/// Two languages to translate between.
+struct LanguagePair: Equatable {
+    let source: String
+    let target: String
+}
+
+/// Shows the system's sheet that downloads `pair`'s languages, then calls `done`. (On
+/// systems without on-device translation nothing ever asks for one.)
+private struct LanguageDownload: ViewModifier {
+    @Binding var pair: LanguagePair?
+    let done: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.modifier(Sheet(pair: $pair, done: done))
+        } else {
+            content
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private struct Sheet: ViewModifier {
+        @Binding var pair: LanguagePair?
+        let done: () -> Void
+        @State private var download: TranslationSession.Configuration?
+
+        func body(content: Content) -> some View {
+            content
+                .onChange(of: pair, initial: true) { _, p in
+                    download = p.map { TranslationSession.Configuration(source: Locale.Language(identifier: $0.source), target: Locale.Language(identifier: $0.target)) }
+                }
+                .translationTask(download) { session in
+                    do { try await session.prepareTranslation() } catch {}
+                    await MainActor.run {
+                        pair = nil
+                        done()
+                    }
+                }
+        }
     }
 }
 

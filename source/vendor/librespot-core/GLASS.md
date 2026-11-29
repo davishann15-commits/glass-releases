@@ -1,8 +1,9 @@
 # librespot-core 0.8.0, patched for Glass
 
 This is librespot-core 0.8.0 from crates.io (MIT licensed, © the librespot
-contributors, https://github.com/librespot-org/librespot) with a change to
-its HTTP client, one to its handling of free accounts, and one lint attribute.
+contributors, https://github.com/librespot-org/librespot) with changes to
+its HTTP client (idle connections, time limits), a way to wait for a session
+to end, one to its handling of free accounts, and one lint attribute.
 `Cargo.toml` in the app uses it via `[patch.crates-io]`; everything else is
 unchanged.
 
@@ -16,6 +17,30 @@ Changes (marked `Glass` in the source):
 - `src/http_client.rs` — the client gets hyper-util's Tokio timer, closes
   connections idle for 30 s and keeps at most 4 per host.
 - `Cargo.toml`, `Cargo.toml.orig` — hyper-util's `tokio` feature, for the timer.
+- `src/http_client.rs`, `src/spclient.rs` — time limits. Upstream has none: a
+  request on a connection that died without a word (the network changed, the
+  computer slept, a phone left Wi-Fi) waited for as long as TCP did, minutes.
+  Connect's loop waits on such requests and does nothing else meanwhile, so
+  playback stopped at the end of the song and no button did anything.
+  - Every connection goes through `glass_tcp`: 10 s to connect, and TCP
+    keepalive (15 s idle, 3 probes 5 s apart; on Linux also 30 s for sent data
+    to be acknowledged), so a dead connection is closed in about 30 s. This is
+    what covers the audio streams, which take their requests from
+    `request_stream` without a limit of their own.
+  - `request` gives an answer 20 s to start and `request_body` 45 s to finish
+    (`HttpClientError::Timeout`, a `DeadlineExceeded`).
+  - `SpClient::request_with_options` asks once more after a timeout, not ten
+    times (each try waits out the whole limit).
+- `src/connection/mod.rs` — the 5 s limit on reaching an access point covers
+  connecting as well as the handshake. Upstream's block there isn't `async`, so
+  it connected first, without a limit: an access point that didn't answer was
+  waited on for over a minute instead of the next one being tried.
+- `src/session.rs` — `Session::glass_invalidated()`: a future that's done when
+  the session is invalid (its connection closed or timed out, or `shutdown`).
+  Nothing told a task that was waiting on something else; see
+  vendor/librespot-connect/GLASS.md.
+- `Cargo.toml` — the tokio dev-dependency (only the "macros" feature, which the
+  dependency has anyway) is gone, so the tests below run from the app.
 - `src/authentication.rs` — an `#[expect(deprecated)]` that nothing matches with
   the dependency versions Glass builds against is an `#[allow]`, so builds stay
   free of warnings.
@@ -43,3 +68,6 @@ version in its client headers. On iOS (only):
 
 Desktop builds behave as before: apart from the `kernel_version()` indirection,
 every change is behind `target_os = "ios"`.
+
+Tests: `cargo test -p librespot-core --lib glass` (a request nobody answers ends
+with a timeout; waiting for a session's end).

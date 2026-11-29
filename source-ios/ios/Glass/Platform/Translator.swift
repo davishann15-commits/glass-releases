@@ -8,7 +8,20 @@ import Translation
 /// `{"lines":[…],"source":"ja"|null,"target":"en"}` and reads
 /// `{"status":"ok"|"same"|"needs_download"|"unsupported"|"undetermined"|"error",…}`.
 /// Nothing leaves the device.
+///
+/// It needs iOS 26 (a translation session that isn't tied to a view): before that the
+/// core is given no translator (`AppleTranslator.onThisSystem`), offers the other ones,
+/// and says on-device translation isn't available here.
 final class AppleTranslator: Translator, @unchecked Sendable {
+    /// The translator, where the system has what it needs.
+    static var onThisSystem: AppleTranslator? {
+        if #available(iOS 26.0, *) { return AppleTranslator() }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-mockTranslate") { return AppleTranslator() }
+        #endif
+        return nil
+    }
+
     /// The last pair that needed a download, for the lyrics view's [download] button.
     nonisolated(unsafe) static var lastNeedsDownload: (source: String, target: String)?
     /// When 文A last turned translation on: if the languages need downloading then, the
@@ -63,6 +76,7 @@ final class AppleTranslator: Translator, @unchecked Sendable {
         }
         guard let src else { return answer(["status": "undetermined"]) }
         if base(src) == base(target) { return answer(["status": "same", "source": src]) }
+        guard #available(iOS 26.0, *) else { return answer(["status": "unsupported", "source": src]) }
         let from = Locale.Language(identifier: src), to = Locale.Language(identifier: target)
         let status = await LanguageAvailability().status(from: from, to: to)
         switch status {
@@ -99,6 +113,7 @@ final class AppleTranslator: Translator, @unchecked Sendable {
 #if DEBUG
 /// Debug builds: what the Translation framework offers on this device (`-probeTranslate`),
 /// written to Documents/probe.log.
+@available(iOS 26.0, *)
 enum TranslateProbe {
     static func run() async {
         var out: [String] = []
@@ -119,6 +134,7 @@ enum TranslateProbe {
     }
 }
 
+@available(iOS 26.0, *)
 enum AppleTranslatorProbeHelper {
     static func translate(_ lines: [String], from: String, to: String) async -> String {
         let session = TranslationSession(installedSource: Locale.Language(identifier: from), target: Locale.Language(identifier: to))

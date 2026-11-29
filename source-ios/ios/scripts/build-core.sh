@@ -21,7 +21,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # The macOS deployment flags Xcode exports must not reach the iOS cross-builds
 # (cc-rs would pass -mmacosx-version-min to clang for C dependencies).
 unset MACOSX_DEPLOYMENT_TARGET SDKROOT
-export IPHONEOS_DEPLOYMENT_TARGET=26.0
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
 case "$WHAT" in
   sim) TARGETS=(aarch64-apple-ios-sim) ;;
@@ -36,6 +36,12 @@ case "$PROFILE" in
 esac
 
 export CARGO_TARGET_DIR="$HERE/target"
+# Release builds get shared: keep this computer's paths (and user name) out of the
+# binary, as scripts/package-macos.sh does for the Mac app.
+if [ "$PROFILE" = release ]; then
+  ROOT="$(cd "$HERE/.." && pwd)"
+  export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$ROOT=/glass --remap-path-prefix=$HOME=/home"
+fi
 cd "$HERE/core"
 for t in "${TARGETS[@]}"; do
   echo "== cargo build --target $t --profile $CARGO_PROFILE"

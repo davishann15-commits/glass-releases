@@ -254,9 +254,9 @@ version = "1"
 features = ["v4"]
 default-features = false
 
-[dev-dependencies.tokio]
-version = "1"
-features = ["macros"]
+# Glass: upstream's tokio dev-dependency (the "macros" feature, which the dependency
+# above already has) is gone, so the app can run this crate's tests:
+# `cargo test -p librespot-core --lib glass`.
 
 [build-dependencies.rand]
 version = "0.9"

@@ -185,7 +185,7 @@ impl GlassCore {
         crate::platform::install_language(&config.language);
         crate::platform::install_translator(translator);
         crate::platform::install_keychain(if config.demo { None } else { keychain });
-        let _ = env_logger_init();
+        env_logger_init(config.demo);
         crate::viz::install();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glass-core").enable_all().build().expect("tokio runtime");
         let (sender, rx) = std::sync::mpsc::channel();
@@ -961,7 +961,10 @@ impl GlassCore {
     }
 }
 
-fn env_logger_init() -> Result<(), log::SetLoggerError> {
+/// What's printed (Xcode's console), as before; and, for now, the log files (see
+/// `logs`): in Files › On My iPhone › Glass › Logs, where they can be read and sent
+/// from the phone itself. The demo keeps none.
+fn env_logger_init(demo: bool) {
     struct Stderr;
     impl log::Log for Stderr {
         fn enabled(&self, m: &log::Metadata) -> bool {
@@ -974,6 +977,10 @@ fn env_logger_init() -> Result<(), log::SetLoggerError> {
         }
         fn flush(&self) {}
     }
-    static LOGGER: Stderr = Stderr;
-    log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info))
+    if demo {
+        static LOGGER: Stderr = Stderr;
+        let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+    } else {
+        crate::logs::install(crate::paths::documents().join("Logs"), Box::new(Stderr), log::LevelFilter::Info);
+    }
 }

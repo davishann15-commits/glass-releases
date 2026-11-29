@@ -120,11 +120,34 @@ struct Tabs: View {
         TabView(selection: Binding(get: { store.tab }, set: { store.tab = $0 })) {
             ForEach(Tab.allCases, id: \.self) { t in
                 TabStack(tab: t)
-                    .toolbarVisibility(.hidden, for: .tabBar)
+                    .systemTabBarHidden()
                     .tag(t)
             }
         }
-        .tabViewStyle(.tabBarOnly)
+        .tabBarOnly()
+    }
+}
+
+/// The same on iOS 17 as on 18 and later, where these were renamed or added.
+private extension View {
+    /// No system tab bar (Glass draws its own).
+    @ViewBuilder func systemTabBarHidden() -> some View {
+        if #available(iOS 18.0, *) { toolbarVisibility(.hidden, for: .tabBar) } else { toolbar(.hidden, for: .tabBar) }
+    }
+
+    /// Tabs only, never the iPad's sidebar (iOS 18 added that; before, tabs are all there is).
+    @ViewBuilder func tabBarOnly() -> some View {
+        if #available(iOS 18.0, *) { tabViewStyle(.tabBarOnly) } else { self }
+    }
+
+    /// Glass's own glass behind a page: the navigation container's background where
+    /// there is one (iOS 18; it stays put while a page slides in), the page's own before.
+    @ViewBuilder func pageBackground() -> some View {
+        if #available(iOS 18.0, *) {
+            containerBackground(for: .navigation) { PageBackground() }
+        } else {
+            background { PageBackground().ignoresSafeArea() }
+        }
     }
 }
 
@@ -138,9 +161,9 @@ struct TabStack: View {
             root
                 // Each page sits on Glass's own glass (the system would paint plain black),
                 // with the album's colors when they apply everywhere.
-                .containerBackground(for: .navigation) { PageBackground() }
+                .pageBackground()
                 .navigationDestination(for: Route.self) { r in
-                    destination(r).containerBackground(for: .navigation) { PageBackground() }
+                    destination(r).pageBackground()
                 }
         }
     }

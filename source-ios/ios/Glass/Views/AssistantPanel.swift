@@ -435,7 +435,7 @@ struct AssistantSignInSession: View {
             .task(id: store.assistantSignIn?.url) {
                 guard let req = store.assistantSignIn, let url = URL(string: req.url) else { return }
                 do {
-                    _ = try await session.authenticate(using: url, callback: .customScheme(req.callbackScheme), preferredBrowserSession: .shared, additionalHeaderFields: [:])
+                    try await session.signIn(at: url, scheme: req.callbackScheme, browser: .shared)
                 } catch {
                     // Closed before finishing: stop waiting (unless the code already arrived).
                     if store.assistant?.signingIn == true { store.core.aiCancelSignIn() }

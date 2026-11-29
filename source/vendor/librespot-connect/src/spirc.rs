@@ -109,9 +109,6 @@ struct SpircTask {
     update_state: bool,
 
     spirc_id: usize,
-
-    /// Glass: the app was told this task's loop ended (see `run`).
-    glass_lost_reported: bool,
 }
 
 static SPIRC_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -145,6 +142,26 @@ const CONTEXT_FETCH_THRESHOLD: usize = 2;
 const VOLUME_UPDATE_DELAY: Duration = Duration::from_millis(500);
 // to reduce updates to remote, we group some request by waiting for a set amount of time
 const UPDATE_STATE_DELAY: Duration = Duration::from_millis(200);
+
+// Glass: time limits for the requests the loop below waits on. While it waits it
+// handles nothing else: no play, pause or skip from the app, and no next song when one
+// ends. Without a limit, a request that got no answer (see librespot-core's
+// `http_client`) held everything up for as long as it took to fail.
+/// Telling Spotify this device's state. (It's sent whole each time, so one that's
+/// dropped is made up for by the next.)
+const STATE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Registering this device on a new dealer connection.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Reading what's to be played (a playlist's songs).
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Glass: `request`'s answer, or an error once `limit` has passed.
+async fn within<T>(limit: Duration, request: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    match tokio::time::timeout(limit, request).await {
+        Ok(answer) => answer,
+        Err(_) => Err(Error::deadline_exceeded("no answer from Spotify in time")),
+    }
+}
 
 /// The spotify connect handle
 pub struct Spirc {
@@ -262,7 +279,6 @@ impl Spirc {
             update_state: false,
 
             spirc_id,
-            glass_lost_reported: false,
         };
 
         let spirc = Spirc { commands: cmd_tx, glass_id: spirc_id };
@@ -459,6 +475,13 @@ impl SpircTask {
             return;
         }
 
+        // Glass: the loop ends the moment the session does. `is_invalid` alone was only
+        // looked at when the next event came: with a song playing that's when the next
+        // one is about to load, so a connection Spotify closed (it does, every few
+        // hours) stopped the music at some later point with nothing to show why.
+        let session_ended = self.session.glass_invalidated();
+        tokio::pin!(session_ended);
+
         while !self.session.is_invalid() && !self.shutdown {
             let commands = self.commands.as_mut();
             let player_events = self.player_events.as_mut();
@@ -468,6 +491,10 @@ impl SpircTask {
             let allow_context_resolving = !self.update_state && !self.update_volume;
 
             tokio::select! {
+                _ = &mut session_ended => {
+                    warn!("the session ended");
+                    break;
+                },
                 // startup of the dealer requires a connection_id, which is retrieved at the very beginning
                 connection_id_update = self.connection_id_update.next() => unwrap! {
                     connection_id_update,
@@ -525,7 +552,8 @@ impl SpircTask {
                 },
                 cmd = async { commands?.recv().await }, if commands.is_some() && self.connect_established => if let Some(cmd) = cmd {
                     if let Err(e) = self.handle_command(cmd).await {
-                        debug!("could not dispatch command: {e}");
+                        // Glass: a warning (a Play that failed here plays nothing).
+                        warn!("could not dispatch command: {e}");
                     }
                 },
                 event = async { player_events?.recv().await }, if player_events.is_some() => if let Some(event) = event {
@@ -592,7 +620,10 @@ impl SpircTask {
         // task ("Internal error { channel closed }").
         if !self.shutdown {
             self.player.emit_session_disconnected_event(self.session.connection_id(), self.session.username());
-            self.glass_lost_reported = true;
+            // And its sound stops now. The player lives until the clean-up below is
+            // done, which takes as long as its requests do; by then the app's new
+            // engine may be playing the same song.
+            self.handle_pause();
         }
 
         if !self.shutdown && self.connect_state.is_active() {
@@ -864,10 +895,12 @@ impl SpircTask {
         trace!("Received connection ID update: {connection_id:?}");
         self.session.set_connection_id(&connection_id);
 
-        let cluster = match self
-            .connect_state
-            .notify_new_device_appeared(&self.session)
-            .await
+        // Glass: within a time limit; failing ends the loop, and the app starts anew.
+        let cluster = match within(
+            SETUP_TIMEOUT,
+            self.connect_state.notify_new_device_appeared(&self.session),
+        )
+        .await
         {
             Ok(res) => Cluster::parse_from_bytes(&res).ok(),
             Err(why) => {
@@ -975,8 +1008,13 @@ impl SpircTask {
                 && cluster.active_device_id != self.session.device_id();
             if became_inactive {
                 info!("device became inactive");
-                self.handle_disconnect().await?;
+                // Glass: the sound stops first, and the player whether or not Spotify
+                // could be told (it played on next to the device that took over for as
+                // long as telling took, and for good when that failed).
+                self.handle_pause();
+                let disconnected = self.handle_disconnect().await;
                 self.handle_stop();
+                disconnected?;
             } else if self.connect_state.is_active() {
                 // fixme: workaround fix, because of missing information why it behaves like it does
                 //  background: when another device sends a connect-state update, some player's position de-syncs
@@ -1263,13 +1301,13 @@ impl SpircTask {
             .update_position_in_relation(self.now_ms());
         self.notify().await?;
 
-        self.connect_state.became_inactive(&self.session).await?;
+        // Glass: within a time limit (see `notify`).
+        within(STATE_TIMEOUT, self.connect_state.became_inactive(&self.session)).await?;
 
-        // Glass: not twice (see `run`).
-        if !self.glass_lost_reported {
-            self.player
-                .emit_session_disconnected_event(self.session.connection_id(), self.session.username());
-        }
+        // Glass: no `SessionDisconnected` from here. Upstream sends it whenever this
+        // device stops being the active one, which includes playback moving to
+        // another device; the app takes the event to mean this task is ending (`run`
+        // sends it then) and starts a new engine, which a hand-over isn't a reason for.
 
         Ok(())
     }
@@ -1458,7 +1496,12 @@ impl SpircTask {
                 update_context,
                 ContextAction::Replace,
             ));
-            let context = self.context_resolver.get_next_context(Vec::new).await;
+            // Glass: within a time limit.
+            let context = within(
+                CONTEXT_TIMEOUT,
+                self.context_resolver.get_next_context(Vec::new),
+            )
+            .await;
             self.handle_next_context(context);
         }
 
@@ -1863,8 +1906,8 @@ impl SpircTask {
 
         self.connect_state.set_now(self.now_ms() as u64);
 
-        self.connect_state
-            .send_state(&self.session)
+        // Glass: within a time limit.
+        within(STATE_TIMEOUT, self.connect_state.send_state(&self.session))
             .await
             .map(|_| ())
     }

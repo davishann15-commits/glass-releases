@@ -146,6 +146,8 @@ unavailable instead of hiding them.
 | Full screen now playing | ✅ | |
 | Media keys + macOS Now Playing widget (with artwork) | ✅ | Play and Pause from headphones (AirPods ear detection) never toggle. |
 | Follows the system audio output | ✅ | Moves to new headphones or speakers mid-song; pauses when the playing device goes away. |
+| Keeps a log, for now | ✅ | While playback troubles are looked into: warnings, and what Glass and its player did (songs loading, pauses, reconnects), a file a day. Three days are kept, 5 MB a day at most. macOS: `~/Library/Caches/Glass/logs`; Linux: `~/.cache/glass/logs`; iPhone: Files › On My iPhone › Glass › Logs. Nothing is sent anywhere. |
+| Carries on after a lost connection | ✅ | Spotify closes a player's connection every few hours, and a network change or a sleep ends it too: Glass reconnects and plays on from where the song was. Offline, what was playing waits up to 5 minutes for the network. A song that can't be fetched is tried again, never skipped or marked unavailable. After a couple of failures in a row it stays paused and says so. |
 | Notifications on track change | ✅ | |
 | Open at login (No / Yes / Minimized) | ✅ | Writes a LaunchAgent (macOS) or an autostart entry (Linux). |
 | Close button minimizes | ✅ | |

@@ -114,6 +114,9 @@ struct SessionInternal {
     cache: Option<Arc<Cache>>,
 
     handle: tokio::runtime::Handle,
+
+    /// Glass: true once the session is invalid, for `Session::glass_invalidated`.
+    glass_invalid: tokio::sync::watch::Sender<bool>,
 }
 
 /// A shared reference to a Spotify session.
@@ -156,6 +159,7 @@ impl Session {
             token_provider: OnceLock::new(),
             login5: OnceLock::new(),
             handle: tokio::runtime::Handle::current(),
+            glass_invalid: tokio::sync::watch::Sender::new(false),
         }))
     }
 
@@ -638,10 +642,26 @@ impl Session {
         self.0.data.write().expect(SESSION_DATA_POISON_MSG).invalid = true;
         self.mercury().shutdown();
         self.channel().shutdown();
+        // Glass: whoever waits for this hears now (see `glass_invalidated`).
+        self.0.glass_invalid.send_replace(true);
     }
 
     pub fn is_invalid(&self) -> bool {
         self.0.data.read().expect(SESSION_DATA_POISON_MSG).invalid
+    }
+
+    /// Glass: done when the session is invalid (at once if it already is): its
+    /// connection closed, timed out, or `shutdown` was called. Nothing else told a
+    /// task that was waiting on something else: Connect's loop only looked at
+    /// `is_invalid` when its next event came, which while a song plays can be minutes
+    /// later, so a connection Spotify closed mid-song ended playback up to a song
+    /// later, at whatever the next event happened to be.
+    pub fn glass_invalidated(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut invalid = self.0.glass_invalid.subscribe();
+        async move {
+            // An error means the session itself is gone.
+            let _ = invalid.wait_for(|invalid| *invalid).await;
+        }
     }
 }
 
@@ -951,5 +971,28 @@ where
         }
 
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    /// Glass: whoever waits for the session to end hears the moment it does, and at
+    /// once if it already has.
+    #[tokio::test]
+    async fn waiting_for_the_end_of_a_session() {
+        let session = Session::new(SessionConfig::default(), None);
+        let ended = session.glass_invalidated();
+        tokio::pin!(ended);
+        let early = tokio::time::timeout(TokioDuration::from_millis(50), &mut ended).await;
+        assert!(early.is_err(), "a live session hasn't ended");
+        session.shutdown();
+        tokio::time::timeout(TokioDuration::from_secs(2), &mut ended)
+            .await
+            .expect("told when the session is shut down");
+        tokio::time::timeout(TokioDuration::from_secs(2), session.glass_invalidated())
+            .await
+            .expect("and afterwards, at once");
     }
 }

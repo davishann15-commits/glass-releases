@@ -3,9 +3,10 @@
 //! no real settings, theme file or account is touched.
 
 use super::root;
-use crate::app::{Action, App, LibFilter, NpView, RightPanel, Route};
+use crate::app::{Action, App, LibFilter, NpView, PendingPlay, RightPanel, Route};
 use crate::lyrics::service::{ProviderSetting, Status};
 use crate::lyrics::{Outcome, Timing};
+use crate::recover;
 use eframe::egui::{self, Key, Modifiers, accesskit::Role, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use std::path::PathBuf;
@@ -1860,4 +1861,90 @@ fn a_free_account_browses_and_hears_why_spotify_songs_dont_play() {
 
     click(&mut h, "Home");
     assert_eq!(h.state().route, Route::Home, "browsing works as for anyone");
+}
+
+/// What the demo is playing, as a new engine would carry on with it.
+fn carry_on(h: &Harness<'static, App>) -> PendingPlay {
+    PendingPlay::resume(h.state().resume_body().expect("a song is on"), false)
+}
+
+#[test]
+fn a_play_while_the_player_cant_connect_waits_for_it() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The engine failed to start and waits to try again (no network when Glass opened, say).
+    let mut h = harness(vec2(1280.0, 820.0), |app| app.engine_status = "Playback engine failed: offline. Trying again in 30 s.".into());
+    click(&mut h, "Sunday Morning");
+    click(&mut h, "play");
+    let p = h.state().pending_play.as_ref().expect("the Play is kept for when the player is up (it used to go to no device at all)");
+    assert_eq!(p.body["context_uri"], "spotify:playlist:p2");
+    assert!(!p.resume && !p.until.passed());
+    assert!(toasted(&h, "Starting playback"));
+}
+
+#[test]
+fn what_was_playing_waits_for_the_connection_to_come_back() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |_| {});
+    assert_eq!(
+        h.state().resume_body().map(|b| (b["context_uri"].clone(), b["offset"]["uri"].clone())),
+        Some(("spotify:playlist:p0".into(), "spotify:track:t0".into())),
+        "the song that's on, in its playlist"
+    );
+    // The connection to Spotify was lost while this computer played, and the new
+    // engine can't start yet (the network is away).
+    let p = carry_on(&h);
+    let app = h.state_mut();
+    app.pb.is_playing = true;
+    app.pending_play = Some(p);
+    app.engine_start_failed("offline".into());
+    assert!(app.pending_play.as_ref().is_some_and(|p| p.resume), "it's kept (it used to be dropped at the first failed try, and playback stayed stopped)");
+    assert!(!app.pb.is_playing, "nothing sounds meanwhile, and the bar shows that");
+    app.engine_start_failed("offline".into());
+    assert!(app.pending_play.is_some(), "and through the next failed try");
+    assert!(toasted(&h, "Playback carries on when it's back"));
+    assert_eq!(h.state().toasts.iter().filter(|(t, _)| t.contains("carries on")).count(), 1, "said once");
+
+    // Not for good: after a long while, music starting by itself is a surprise.
+    let app = h.state_mut();
+    app.pending_play.as_mut().unwrap().until = recover::Deadline::within(std::time::Duration::ZERO);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    app.engine_start_failed("offline".into());
+    assert!(app.pending_play.is_none() && !app.pb.is_playing);
+}
+
+#[test]
+fn a_pause_calls_off_carrying_on() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |_| {});
+    let p = carry_on(&h);
+    let app = h.state_mut();
+    app.pb.is_playing = true;
+    app.pending_play = Some(p);
+    // Spotify reports nothing active while the new engine connects: still "playing".
+    app.apply_player_state(serde_json::Value::Null);
+    assert!(app.pb.is_playing, "what's about to carry on isn't shown as paused meanwhile");
+    app.act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(h.state().pending_play.is_none() && !h.state().pb.is_playing, "Pause while reconnecting means stay paused");
+    // With nothing waiting, nothing active is nothing playing.
+    h.state_mut().pb.is_playing = true;
+    h.state_mut().apply_player_state(serde_json::Value::Null);
+    assert!(!h.state().pb.is_playing);
+}
+
+#[test]
+fn playback_that_keeps_failing_stops_trying_and_says_so() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |_| {});
+    let body = h.state().resume_body();
+    for attempt in 1..=2 {
+        h.state_mut().playback_failed(body.clone(), None);
+        let app = h.state();
+        assert!(app.pending_play.as_ref().is_some_and(|p| p.resume) && app.pb.is_playing, "failure {attempt}: a new engine carries on with the same song");
+        assert!(!toasted(&h, "Couldn't play that"));
+    }
+    h.state_mut().playback_failed(body, None);
+    assert!(h.state().pending_play.is_none() && !h.state().pb.is_playing, "the third in a row: paused, not tried forever");
+    assert!(toasted(&h, "Couldn't play that just now"));
+    assert!(!toasted(&h, "isn't available"), "and never blamed on the song");
 }

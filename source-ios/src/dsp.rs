@@ -55,6 +55,13 @@ type Filter = DirectForm2Transposed<f64>;
 /// Opens the output.
 pub type Open = Box<dyn Fn() -> SinkResult<Box<dyn Sink>> + Send>;
 
+/// Told why the output failed (see `DspSink::reporting`).
+pub type Report = Box<dyn Fn(String) + Send>;
+
+/// The same failure isn't reported again within this long (the player tries a failed
+/// start twice in a row).
+const REPORT_AGAIN: Duration = Duration::from_secs(5);
+
 /// Wraps librespot's rodio sink, opening it the first time something plays and
 /// again on the current default output when the system output changes (see
 /// `crate::audio_out`) or after the device failed.
@@ -67,6 +74,9 @@ pub struct DspSink {
     /// has stayed paused: the app is pausing playback, and the new output (the
     /// speakers, usually) waits for the player's next `start`.
     held: Option<Instant>,
+    /// Who hears when the output fails, and what they last heard and when.
+    report: Option<Report>,
+    reported: Option<(Instant, String)>,
     params: std::sync::Arc<DspParams>,
     seen_version: u64,
     state: DspState,
@@ -95,6 +105,8 @@ impl DspSink {
             output_seen,
             started: false,
             held: None,
+            report: None,
+            reported: None,
             params,
             seen_version: 0,
             state: DspState { eq_enabled: false, gains: [0.0; 6], mono: false },
@@ -104,6 +116,27 @@ impl DspSink {
         };
         s.refresh();
         s
+    }
+
+    /// `report` hears why whenever the output can't be opened or stops taking audio.
+    /// The player pauses then, and says nothing: without this, a song that "won't
+    /// start" (no usable output device) and one that "pauses by itself" (the output
+    /// stalled) look like nothing happened at all.
+    pub fn reporting(mut self, report: Report) -> Self {
+        self.report = Some(report);
+        self
+    }
+
+    fn failed(&mut self, e: &librespot_playback::audio_backend::SinkError) {
+        let why = output_error(&e.to_string());
+        if self.reported.as_ref().is_some_and(|(at, last)| *last == why && at.elapsed() < REPORT_AGAIN) {
+            return;
+        }
+        log::warn!("audio output: {why}");
+        if let Some(report) = &self.report {
+            report(why.clone());
+        }
+        self.reported = Some((Instant::now(), why));
     }
 
     fn refresh(&mut self) {
@@ -162,6 +195,17 @@ impl DspSink {
             }
         }
     }
+}
+
+/// An output error without librespot's wrapping ("<RodioSink> No Device Available").
+fn output_error(e: &str) -> String {
+    let e = match e.rsplit_once("<RodioSink> ") {
+        Some((_, rest)) => rest,
+        // "Audio Sink Error On Write: …"
+        None => e.strip_prefix("Audio Sink Error").and_then(|rest| rest.split_once(": ")).map_or(e, |(_, rest)| rest),
+    };
+    let e = e.trim().strip_prefix("Output Error: ").unwrap_or(e.trim());
+    if e.is_empty() { "unknown error".into() } else { e.to_string() }
 }
 
 /// Transparent below 0.8, then eases smoothly towards ±1.0 instead of clipping.
@@ -223,9 +267,10 @@ impl Sink for DspSink {
         self.started = true;
         let r = self.output().and_then(|s| s.start());
         self.held = None;
-        if r.is_err() {
+        if let Err(e) = &r {
             self.inner = None;
             self.started = false;
+            self.failed(e);
         }
         r
     }
@@ -263,8 +308,9 @@ impl Sink for DspSink {
             raw => raw,
         };
         let r = self.write_out(packet, converter);
-        if r.is_err() {
+        if let Err(e) = &r {
             self.inner = None;
+            self.failed(e);
         }
         r
     }
@@ -307,6 +353,34 @@ mod tests {
         fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
             Ok(())
         }
+    }
+
+    /// An output that can't be opened, then one that stops taking audio: the app hears
+    /// why each time (once, though the player tries a failed start twice).
+    #[test]
+    fn a_failing_output_says_why() {
+        use librespot_playback::audio_backend::SinkError;
+        struct Stalls;
+        impl Sink for Stalls {
+            fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+                Err(SinkError::OnWrite("<RodioSink> Output Error: the audio output stopped taking audio".into()))
+            }
+        }
+        let quiet = || Arc::new(DspParams::new(DspState { eq_enabled: false, gains: [0.0; 6], mono: false }));
+        let heard = Arc::new(StdMutex::new(Vec::new()));
+        let h = heard.clone();
+        let mut none = DspSink::new(Box::new(|| Err(SinkError::ConnectionRefused("<RodioSink> No Device Available".into()))), quiet()).reporting(Box::new(move |why| h.lock().unwrap().push(why)));
+        assert!(none.start().is_err());
+        assert!(none.start().is_err());
+        assert_eq!(*heard.lock().unwrap(), ["No Device Available"]);
+
+        let h = heard.clone();
+        let mut stalls = DspSink::new(Box::new(|| Ok(Box::new(Stalls) as Box<dyn Sink>)), quiet()).reporting(Box::new(move |why| h.lock().unwrap().push(why)));
+        stalls.start().unwrap();
+        assert!(stalls.write(AudioPacket::Samples(vec![0.0; 8]), &mut Converter::new(None)).is_err());
+        assert_eq!(heard.lock().unwrap().last().map(String::as_str), Some("the audio output stopped taking audio"));
+        assert!(stalls.inner.is_none(), "and the output is opened afresh next time");
+        assert_eq!(output_error("Audio Sink Error On Write: the device is busy"), "the device is busy");
     }
 
     #[test]

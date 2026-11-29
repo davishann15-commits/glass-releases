@@ -486,6 +486,10 @@ sp/              Spotify's internal services (what the desktop app itself uses):
                  playlists, collection, batched metadata, recently played,
                  profiles, GraphQL search/artist/browse, Connect player state
 engine.rs        librespot session + player + Spotify Connect device
+recover.rs       carrying on after the connection to Spotify drops or a song can't
+                 be fetched: how often by itself, and for how long it waits
+logs.rs          log files, for now: a file a day in the cache folder's logs/
+                 (macOS: ~/Library/Caches/Glass/logs), three days kept
 dsp.rs           6-band EQ, mono and soft limiter; opens the audio output when
                  something plays (and lets it rest when nothing does)
 downloads.rs     whole tracks from the CDN, in parallel, kept in the encrypted audio cache

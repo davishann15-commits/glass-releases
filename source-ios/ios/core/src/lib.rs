@@ -31,6 +31,8 @@ mod engine;
 mod local;
 #[path = "../../../src/local_index.rs"]
 mod local_index;
+#[path = "../../../src/logs.rs"]
+mod logs;
 #[path = "../../../src/lyrics/mod.rs"]
 mod lyrics;
 #[path = "../../../src/model.rs"]
@@ -39,6 +41,8 @@ mod model;
 mod palette;
 #[path = "../../../src/playlists.rs"]
 mod playlists;
+#[path = "../../../src/recover.rs"]
+mod recover;
 #[path = "../../../src/save_song/mod.rs"]
 mod save_song;
 #[path = "../../../src/share.rs"]

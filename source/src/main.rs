@@ -36,10 +36,12 @@ mod heap;
 mod instance;
 mod local;
 mod local_index;
+mod logs;
 mod lyrics;
 mod model;
 mod palette;
 mod playlists;
+mod recover;
 mod save_song;
 mod share;
 mod sp;
@@ -62,7 +64,15 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result {
     let demo_home = demo::use_own_home();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // What's printed (warnings, or what RUST_LOG asks for), as before; and, for now,
+    // the log files (see `logs`). The demo keeps none.
+    let printed = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).build();
+    let level = printed.filter();
+    if std::env::var_os("GLASS_DEMO").is_some() {
+        let _ = log::set_boxed_logger(Box::new(printed)).map(|()| log::set_max_level(level));
+    } else {
+        logs::install(config::cache_dir().join("logs"), Box::new(printed), level);
+    }
     viz::install();
     let minimized = std::env::args().any(|a| a == "--minimized");
     // One Glass at a time: another build replaces the running one; the same

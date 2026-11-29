@@ -39,12 +39,36 @@ Changes (all marked `Glass` in the source):
 - `src/state.rs` — the device reports `supports_dj`, so other Spotify apps
   can start the DJ on Glass.
 - `src/spirc.rs` — when the main loop ends on its own (the session or a
-  dealer stream died), `SessionDisconnected` goes to the player at once.
-  Upstream sent it only from `handle_disconnect`, after two requests to
-  Spotify that fail when the network is what went away, so the app never
-  heard and kept sending commands to the closed task ("Internal error
-  { channel closed }"); it isn't sent twice. `Shutdown` ends the loop even
-  when telling Spotify fails.
+  dealer stream died), `SessionDisconnected` goes to the player at once, and
+  the player is paused. Upstream sent the event only from
+  `handle_disconnect`, after two requests to Spotify that fail when the
+  network is what went away, so the app never heard and kept sending commands
+  to the closed task ("Internal error { channel closed }"). `Shutdown` ends
+  the loop even when telling Spotify fails.
+- `src/spirc.rs` — staying alive and answering:
+  - The loop ends the moment the session does
+    (`Session::glass_invalidated`, in Glass's librespot-core). Upstream only
+    looks at `is_invalid` when the loop's next event comes. With a song
+    playing that's when the next one is about to load: a connection Spotify
+    closed mid-song (it closes them every few hours) stopped the music up to
+    a song later, at whatever came next.
+  - `SessionDisconnected` now only means that: the loop ended.
+    `handle_disconnect` no longer sends it, since it also runs when playback
+    moves to another device, which the app took for a dead engine (and
+    started a new one).
+  - The requests the loop waits on have time limits (`STATE_TIMEOUT`,
+    `SETUP_TIMEOUT`, `CONTEXT_TIMEOUT`): sending this device's state,
+    registering on a new dealer connection, reading a context for a load.
+    The loop handles nothing else while it waits (no play, pause or skip, no
+    next song), and upstream waits for as long as the request takes to fail.
+  - When another device takes over, the sound stops first and the player
+    stops whether or not Spotify could be told (upstream returned early when
+    that failed, and kept playing).
+  - A command that fails is logged as a warning (a Play that fails here plays
+    nothing).
+  - `PlayerEvent::Failed` (Glass's librespot-playback: a song that couldn't
+    be fetched for now) is left alone: nothing is marked unavailable and
+    nothing is skipped. The app reconnects and carries on.
 - `src/spirc.rs`, `src/state/tracks.rs`, `src/glass.rs` — the queue:
   `set_queue_hook` hears what's next with each state update (URIs, and which
   the user queued; with `Spirc::glass_id` to tell devices apart), and
