@@ -7,6 +7,8 @@ import Translation
 /// Lookups run only while this is on screen (`lyrics_visible`).
 struct LyricsPane: View {
     @Environment(Store.self) private var store
+    @Environment(\.stage) private var stage
+    @Environment(\.visualizerApart) private var apart
     let embedded: Bool
 
     var body: some View {
@@ -22,25 +24,28 @@ struct LyricsPane: View {
                     // On its own line (full width, wraps): "from Japanese · Apple, on this
                     // device", "translating…", or what's needed and the button for it.
                     if let t = m.translation, m.state == .found, m.translationMode != .off { TranslationNote(t: t) }
+                    let viz = !apart && store.settings?.visualizer ?? false ? max(64, 300 * CGFloat(look.viz.height)) : 0
                     if let picker = m.picker {
                         PickerView(m: m, picker: picker)
                     } else {
-                        content(m)
+                        // Lyrics run on behind the top of the visualizer and melt away there.
+                        let melt = m.state == .found && !(embedded && m.timing == .plain) ? viz * 0.45 : 0
+                        content(m, melt: melt).padding(.bottom, melt > 0 ? -(melt + 8) : 0)
                     }
-                    if store.settings?.visualizer ?? false {
-                        VisualizerView().frame(height: max(64, 300 * CGFloat(Look.shared.viz.height)))
+                    if viz > 0 {
+                        VisualizerView().frame(height: viz).allowsHitTesting(false)
                     }
-                    if m.state == .found, m.picker == nil { LyricsFooter(m: m) }
+                    if m.state == .found, m.picker == nil, !stage { LyricsFooter(m: m) }
                 }
             } else {
                 Unavailable(title: "nothing playing", detail: "Lyrics follow the song that's playing.")
             }
         }
-        .onAppear { store.core.lyricsVisible(visible: true) }
-        .onDisappear { store.core.lyricsVisible(visible: false) }
+        .onAppear { store.showsLyrics(true) }
+        .onDisappear { store.showsLyrics(false) }
     }
 
-    @ViewBuilder private func content(_ m: LyricsModel) -> some View {
+    @ViewBuilder private func content(_ m: LyricsModel, melt: CGFloat) -> some View {
         let look = Look.shared
         switch m.state {
         case .nothingPlaying:
@@ -48,7 +53,7 @@ struct LyricsPane: View {
         case let .loading(provider):
             Unavailable(title: "finding lyrics", detail: "Looking on \(provider)…")
         case .found:
-            if m.timing == .plain { PlainLyrics(m: m, embedded: embedded) } else { SyncedLyrics(m: m, embedded: embedded) }
+            if m.timing == .plain { PlainLyrics(m: m, embedded: embedded, melt: melt) } else { SyncedLyrics(m: m, embedded: embedded, melt: melt) }
         case .instrumental:
             VStack(spacing: 10) {
                 Text("♪  instrumental").gFont(20).foregroundStyle(look.foreground)
@@ -149,11 +154,17 @@ private func progress(_ tokens: [LyricToken], _ pos: UInt64) -> [Double] {
 /// vocals under their line, a duet's voices on two sides, distance fade, tap a line
 /// to play from it, drag to read ahead ("↓ back to current line").
 struct SyncedLyrics: View {
+    @GlassAccent private var accent
     @Environment(Store.self) private var store
     @Environment(\.accessibilityReduceMotion) private var systemReduce
     @ScaledMetric(relativeTo: .title3) private var unit: CGFloat = 1
     let m: LyricsModel
     let embedded: Bool
+    /// Larger or smaller than the theme's size (the car's screen has its own choice).
+    var scale: CGFloat = 1
+    /// How much of the bottom lies under what follows (the visualizer): lines fade out
+    /// across it, and the current line is placed in what's above.
+    var melt: CGFloat = 0
     @State private var current: Int?
     @State private var active: [Int] = []
     @State private var manual = false
@@ -161,12 +172,13 @@ struct SyncedLyrics: View {
     var body: some View {
         let look = Look.shared
         let style = look.lyrics
-        let anchorY: CGFloat = style.position == "top" ? 0.2 : style.position == "middle" ? 0.5 : 0.38
+        let place: CGFloat = style.position == "top" ? 0.2 : style.position == "middle" ? 0.5 : 0.38
         let reduce = systemReduce || look.reduceMotion
         let duet = m.lines.contains { $0.voice == .other }
         GeometryReader { g in
+            let anchorY = place * max(g.size.height - melt, 0) / max(g.size.height, 1)
             // Dynamic Type scales the lyrics too (a larger cap for the accessibility sizes).
-            let size = min(max(g.size.width * 0.05 * CGFloat(style.size) * 1.6, 15) * unit, 44 * max(unit, 1)).rounded()
+            let size = (min(max(g.size.width * 0.05 * CGFloat(style.size) * 1.6, 15) * unit, 44 * max(unit, 1)) * scale).rounded()
             let gap = size * 0.55 * CGFloat(style.spacing)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -174,6 +186,7 @@ struct SyncedLyrics: View {
                         Color.clear.frame(height: g.size.height * anchorY)
                         ForEach(Array(m.lines.enumerated()), id: \.offset) { i, line in
                             LyricRow(m: m, index: i, line: line, size: size, focus: current, lit: active.contains(i), duet: duet, reduce: reduce)
+                                .blurredAtEdges(bottom: SoftEdges.bottom(melt))
                                 .id(i)
                                 .onTapGesture {
                                     store.core.seek(positionMs: seekTarget(line.startMs, m))
@@ -189,6 +202,7 @@ struct SyncedLyrics: View {
                 }
                 .scrollIndicators(.hidden)
                 .onScrolledByHand { manual = true }
+                .softEdges(bottom: SoftEdges.bottom(melt))
                 .overlay(alignment: .bottom) {
                     if manual {
                         Button {
@@ -196,11 +210,15 @@ struct SyncedLyrics: View {
                             if let c = current { withAnimation(reduce ? nil : .easeOut(duration: 0.4)) { proxy.scrollTo(c, anchor: UnitPoint(x: 0.5, y: anchorY)) } }
                         } label: {
                             Text("↓ back to current line").gFont(12.5).foregroundStyle(look.foreground)
-                                .padding(.horizontal, 14).padding(.vertical, 8).panel()
+                                .padding(.horizontal, 16).padding(.vertical, 9)
+                                .background(accent.opacity(0.16), in: Capsule())
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(accent.opacity(0.45), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                        .padding(.bottom, 8)
+                        .padding(.bottom, melt + 14)
                         .accessibilityLabel("Back to the current line")
+                        .transition(.opacity)
                     }
                 }
                 .background(
@@ -408,6 +426,41 @@ private extension View {
     }
 }
 
+/// Lyrics leave at the top and bottom by melting into the glass, not at a hard line:
+/// they fade out, and lose focus as they go.
+enum SoftEdges {
+    static let top: CGFloat = 28
+    /// The fade at the bottom: across what lies under the visualizer, and a line above it.
+    static func bottom(_ melt: CGFloat) -> CGFloat { melt > 0 ? melt + 44 : 36 }
+    /// An even-looking fade (a straight one shows where it starts and ends).
+    fileprivate static let stops: [Gradient.Stop] = (0...8).map { k in
+        let t = Double(k) / 8
+        return .init(color: .black.opacity(t * t * (3 - 2 * t)), location: t)
+    }
+}
+
+extension View {
+    func softEdges(top: CGFloat = SoftEdges.top, bottom: CGFloat) -> some View {
+        mask {
+            VStack(spacing: 0) {
+                LinearGradient(stops: SoftEdges.stops, startPoint: .top, endPoint: .bottom).frame(height: top)
+                Color.black
+                LinearGradient(stops: SoftEdges.stops, startPoint: .bottom, endPoint: .top).frame(height: bottom)
+            }
+        }
+    }
+
+    /// For what scrolls inside `softEdges`: out of focus the further it is into the edge.
+    fileprivate func blurredAtEdges(bottom: CGFloat) -> some View {
+        visualEffect { content, g in
+            let y = g.frame(in: .scrollView(axis: .vertical)).midY
+            let h = g.bounds(of: .scrollView(axis: .vertical))?.height ?? 0
+            let into = h <= 0 ? 0 : max((SoftEdges.top - y) / SoftEdges.top, (y - (h - bottom)) / bottom, 0)
+            return content.blur(radius: min(into, 1) * 5)
+        }
+    }
+}
+
 /// How bright a color looks (0 dark – 1 light).
 private func luminance(_ c: Color) -> Float {
     let r = c.resolve(in: EnvironmentValues())
@@ -485,6 +538,7 @@ struct Sweep: TextRenderer {
 struct PlainLyrics: View {
     let m: LyricsModel
     let embedded: Bool
+    var melt: CGFloat = 0
     var body: some View {
         let look = Look.shared
         let color = look.lyricsCurrent
@@ -504,7 +558,13 @@ struct PlainLyrics: View {
             }
         }
         .textSelection(.enabled)
-        if embedded { content } else { ScrollView { content }.scrollIndicators(.hidden) }
+        if embedded {
+            content
+        } else {
+            ScrollView { content.padding(.top, 10).padding(.bottom, melt + 40) }
+                .scrollIndicators(.hidden)
+                .softEdges(top: 14, bottom: SoftEdges.bottom(melt))
+        }
     }
 }
 
@@ -603,11 +663,14 @@ struct LyricsFooter: View {
         let look = Look.shared
         VStack(alignment: .leading, spacing: 4) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    modeButton
-                    Spacer(minLength: 4)
-                    wrongLyrics
-                    timing
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        modeButton
+                        Spacer(minLength: 4)
+                        wrongLyrics
+                        timing
+                    }
+                    provenance
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
@@ -616,17 +679,22 @@ struct LyricsFooter: View {
                         wrongLyrics
                     }
                     HStack(spacing: 6) {
+                        provenance
                         Spacer(minLength: 0)
                         timing
                     }
                 }
             }
-            Button { showDetail.toggle() } label: {
-                Text(m.pending ? m.provenance + " · looking for word timing…" : m.provenance).gFont(11).foregroundStyle(look.muted).lineLimit(1)
-            }
-            .buttonStyle(.plain)
             if showDetail { Text(m.detail).gFont(11).foregroundStyle(look.muted).textSelection(.enabled) }
         }
+    }
+
+    private var provenance: some View {
+        Button { showDetail.toggle() } label: {
+            Text(m.pending ? m.provenance + " · looking for word timing…" : m.provenance).gFont(11).foregroundStyle(Look.shared.muted).lineLimit(1)
+                .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
     }
 
     private var modeButton: some View {

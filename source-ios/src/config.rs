@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Written into settings.json; see `Settings::upgrade`.
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 
 /// Spotify's desktop client ID, the same one librespot uses by default.
 /// You can replace it with your own app's ID in settings.json.
@@ -266,6 +266,16 @@ pub struct Settings {
     // Account
     pub client_id: String,
     pub device_name: String,
+    /// The account (its id) that has been told why its songs play on another device:
+    /// Spotify gives it no keys for Glass's own player (see `recover::Refusal`). Said
+    /// once, not every time Glass opens.
+    pub told_no_keys: String,
+    /// The account (its id) whose songs have played in Glass itself: a key refused
+    /// there is taken for a passing refusal first (see `recover::Keys`).
+    pub had_keys: String,
+    /// The Spotify app picked in Devices for an account that plays elsewhere (a device
+    /// of this one's kind: see `recover::other_device`), for the next time Glass opens.
+    pub elsewhere_device: String,
 
     // Audio quality
     pub streaming_quality: Quality,
@@ -304,9 +314,9 @@ pub struct Settings {
     /// `show_npv_on_play`, so the old default doesn't carry over.)
     pub now_playing_on_play: bool,
     pub track_notifications: bool,
-    /// Now Playing and the player bar take their colors from the album cover.
+    /// Colors come from the cover of what's playing.
     pub album_colors: bool,
-    /// Album colors on every page, not only Now Playing and the player bar.
+    /// Album colors on every page (the default), not only Now Playing and the player bar.
     pub album_everywhere: bool,
     /// Which parts take the album's colors (the rest keep the theme's).
     pub album_parts: crate::palette::AlbumParts,
@@ -349,6 +359,9 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             client_id: DEFAULT_CLIENT_ID.into(),
             device_name: "Glass".into(),
+            told_no_keys: String::new(),
+            had_keys: String::new(),
+            elsewhere_device: String::new(),
             streaming_quality: Quality::High,
             normalize: true,
             loudness: Loudness::Normal,
@@ -376,7 +389,7 @@ impl Default for Settings {
             auto_update: true,
             track_notifications: false,
             album_colors: true,
-            album_everywhere: false,
+            album_everywhere: true,
             album_parts: Default::default(),
             autostart: Autostart::Off,
             close_minimizes: false,
@@ -426,6 +439,11 @@ impl Settings {
         // was opt-in from 1.0.0-beta.6 (version 1) while it needed pairing.
         if self.version < 2 {
             self.share_local_files = true;
+        }
+        // Version 3: album colors go to every page by default, as they do on iPhone (they
+        // kept to Now Playing and the player bar, unless the theme panel said otherwise).
+        if self.version < 3 {
+            self.album_everywhere = true;
         }
         self.version = SETTINGS_VERSION;
     }
@@ -499,5 +517,16 @@ mod tests {
         chosen.upgrade();
         assert!(!chosen.share_local_files, "turned off since: kept");
         assert!(Settings::default().share_local_files);
+    }
+
+    #[test]
+    fn album_colors_are_everywhere_after_upgrading_and_a_later_choice_is_kept() {
+        let mut old: Settings = serde_json::from_str(r#"{"version": 2, "album_everywhere": false, "album_colors": false}"#).unwrap();
+        old.upgrade();
+        assert!(old.album_everywhere && !old.album_colors, "everywhere when on, and still off for whoever turned them off");
+        let mut chosen: Settings = serde_json::from_str(r#"{"version": 3, "album_everywhere": false}"#).unwrap();
+        chosen.upgrade();
+        assert!(!chosen.album_everywhere, "kept to Now Playing since: kept");
+        assert!(Settings::default().album_everywhere);
     }
 }

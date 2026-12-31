@@ -49,7 +49,8 @@ pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
         NpView::Queue => side_list(app, ui, "queue / up next", right::queue),
         NpView::Devices => side_list(app, ui, "devices", right::devices),
         NpView::Playlist => playlist_view(app, ui, view),
-        NpView::Lyrics => lyrics_view(app, ui, view, footer),
+        // Lyrics run on behind the top of the visualizer, and melt away there.
+        NpView::Lyrics => lyrics_view(app, ui, view, footer, viz.map_or(0.0, |r| r.height() * 0.4)),
     });
     if let Some(r) = viz {
         visualizer::show(app, ui, r);
@@ -478,6 +479,43 @@ fn wipe(g: &std::sync::Arc<egui::Galley>, progress: &[f32], lit: &[Color32], wai
     std::sync::Arc::new(out)
 }
 
+/// The soft ends of the lyrics: lines fade out over `above` and `below` points at the top
+/// and bottom instead of being cut off there. (The window is see-through, so nothing can
+/// be painted over them: the letters themselves fade.)
+struct Edges {
+    top: f32,
+    bottom: f32,
+    above: f32,
+    below: f32,
+}
+
+impl Edges {
+    /// How much shows at height `y`: 0 at the ends to 1 inside, with no visible start.
+    fn at(&self, y: f32) -> f32 {
+        let t = ((y - self.top) / self.above).min((self.bottom - y) / self.below).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// `g` drawn at `at` with its letters faded where they're near an end (in `color`, or
+    /// their own colors), or `None` when it's clear of both.
+    fn melt(&self, g: &std::sync::Arc<egui::Galley>, at: egui::Pos2, color: Option<Color32>) -> Option<std::sync::Arc<egui::Galley>> {
+        if at.y >= self.top + self.above && at.y + g.size().y <= self.bottom - self.below {
+            return None;
+        }
+        let mut out = (**g).clone();
+        for placed in &mut out.rows {
+            let y = at.y + placed.pos.y;
+            let mut row = (*placed.row).clone();
+            let range = row.visuals.glyph_vertex_range.clone();
+            for v in &mut row.visuals.mesh.vertices[range] {
+                v.color = color.unwrap_or(v.color).gamma_multiply(self.at(y + v.pos.y));
+            }
+            placed.row = std::sync::Arc::new(row);
+        }
+        Some(std::sync::Arc::new(out))
+    }
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
@@ -619,7 +657,7 @@ fn provider_name(app: &App) -> &'static str {
     }
 }
 
-fn lyrics_view(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect) {
+fn lyrics_view(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, under: f32) {
     if app.lyrics_picker.is_some() {
         return picker(app, ui, rect);
     }
@@ -637,7 +675,7 @@ fn lyrics_view(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect) {
     };
     let tried = |res: &Resolved| res.tried.iter().skip(1).map(|(p, what)| format!("{}: {what}", p.label())).collect::<Vec<_>>().join(" · ");
     match &res.outcome {
-        Outcome::Found { lyrics, how } => show_lyrics(app, ui, rect, footer_at, &track, lyrics, *how, &res),
+        Outcome::Found { lyrics, how } => show_lyrics(app, ui, rect, footer_at, under, &track, lyrics, *how, &res),
         Outcome::Instrumental { .. } => {
             header(ui, rect, "lyrics / instrumental", None);
             message(app, ui, rect, "♪  instrumental", "LRCLIB lists this recording as instrumental.", |app, ui| {
@@ -703,7 +741,7 @@ fn lyrics_view(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &TrackRef, lyrics: &Lyrics, how: Match, res: &Resolved) {
+fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, under: f32, track: &TrackRef, lyrics: &Lyrics, how: Match, res: &Resolved) {
     let st = theme::lyrics_style();
     let tip = match lyrics.timing {
         Timing::Syllable => "The provider timed every syllable; they light up as they're sung.",
@@ -716,7 +754,10 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
     let header_w = ui.painter().layout_no_wrap(title, theme::regular(13.0), col::sub()).size().x;
     credits(ui, rect, lyrics, header_w);
     // The footer sits at the very bottom of the right side (under the visualizer when it shows).
-    let body = Rect::from_min_max(pos2(rect.left(), rect.top() + px(34.0)), pos2(rect.right(), rect.bottom().min(footer_at.top()) - px(6.0)));
+    // `under` of it lies behind the visualizer; what's above that is where lines are read.
+    let clear = rect.bottom().min(footer_at.top()) - px(6.0);
+    let body = Rect::from_min_max(pos2(rect.left(), rect.top() + px(34.0)), pos2(rect.right(), clear + under));
+    let edges = Edges { top: body.top(), bottom: body.bottom(), above: px(26.0), below: if under > 0.0 { under + px(40.0) } else { px(34.0) } };
     footer(app, ui, footer_at, lyrics, how, res);
 
     let wrap = rect.width();
@@ -755,14 +796,18 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
                             ui.add_space(gap);
                             continue;
                         }
+                        let base = ui.opacity();
+                        ui.set_opacity(base * edges.at(ui.cursor().top() + size * 0.6));
                         ui.add(egui::Label::new(RichText::new(main).font(regular.clone()).color(st.current.color32())).wrap());
                         if mode == Mode::Below
                             && let Some(t) = t.filter(|t| !t.eq_ignore_ascii_case(main))
                         {
                             ui.add(egui::Label::new(RichText::new(t).font(small.clone()).color(st.other.color32())).wrap());
                         }
+                        ui.set_opacity(base);
                         ui.add_space(gap * 0.4);
                     }
+                    ui.add_space(under);
                 });
             });
         });
@@ -919,7 +964,7 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
         "middle" => 0.5,
         _ => 0.38,
     };
-    let anchor = body.top() + body.height() * place;
+    let anchor = body.top() + (clear - body.top()) * place;
     let anchor_x = |a: egui::Align| match a {
         egui::Align::Center => rect.center().x,
         egui::Align::RIGHT => rect.right(),
@@ -966,7 +1011,7 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
             let e = emphasis[i];
             let x = anchor_x(m.align[i]);
             // Lines fade with distance from the current one.
-            let dist = (((top + h / 2.0) - anchor).abs() / (body.height() * 0.6)).min(1.0);
+            let dist = (((top + h / 2.0) - anchor).abs() / ((clear - body.top()) * 0.6)).min(1.0);
             let other = other_color.gamma_multiply(1.0 - dist * st.fade);
             let mut color = lerp_color(other, current_color, e);
             if Some(i) == cur && flash > 0.0 {
@@ -989,6 +1034,10 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
                 if a * alpha <= 0.01 {
                     return;
                 }
+                let (g, c) = match edges.melt(&g, at, c) {
+                    Some(g) => (g, None),
+                    None => (g, c),
+                };
                 let mut shape = egui::epaint::TextShape::new(at, g, color);
                 shape.override_text_color = c;
                 shape.opacity_factor = a * alpha;
@@ -1031,10 +1080,7 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
                 // The translation: quieter than its line, brighter when it's current.
                 let g = ui.painter().layout_job(job);
                 let tc = lerp_color(other.gamma_multiply(0.8), current_color.gamma_multiply(0.82), e);
-                let mut shape = egui::epaint::TextShape::new(pos2(x, top + mh + back_h(i) + trans_gap), g, tc);
-                shape.override_text_color = Some(tc);
-                shape.opacity_factor = alpha;
-                painter.add(shape);
+                draw(g, pos2(x, top + mh + back_h(i) + trans_gap), 1.0, Some(tc));
             }
         }
     };
@@ -1053,10 +1099,11 @@ fn show_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, footer_at: Rect, track: &
         manual = None;
     }
     if manual.is_some() {
-        let r = Rect::from_center_size(pos2(body.center().x, body.bottom() - px(26.0)), vec2(px(240.0), px(40.0)));
+        let r = Rect::from_center_size(pos2(body.center().x, clear - px(26.0)), vec2(px(240.0), px(40.0)));
         let back = ui.scope_builder(UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
             let size = vec2(px(236.0), px(40.0));
-            ui.painter().rect_filled(Rect::from_center_size(r.center(), size), theme::small_radius(), col::overlay());
+            // Tinted like the glass around it (the album's colors, when they're on).
+            ui.painter().rect_filled(Rect::from_center_size(r.center(), size), theme::small_radius(), mix(col::overlay(), col::accent(), 0.14));
             widgets::bracket_button(ui, None, "↓ back to current line", true).clicked()
         });
         if back.inner {
@@ -1362,6 +1409,16 @@ mod tests {
         // A bright highlight is used as it is.
         let pink = Color32::from_rgb(0xF0, 0x80, 0xE0);
         assert_eq!(sung_color(pink, Color32::from_rgb(0x6D, 0x3A, 0x78), text), pink);
+    }
+
+    #[test]
+    fn lyrics_fade_out_toward_both_ends() {
+        let e = Edges { top: 100.0, bottom: 500.0, above: 26.0, below: 120.0 };
+        assert_eq!((e.at(100.0), e.at(500.0), e.at(90.0), e.at(520.0)), (0.0, 0.0, 0.0, 0.0), "gone at the ends and past them");
+        assert_eq!((e.at(126.0), e.at(300.0), e.at(380.0)), (1.0, 1.0, 1.0), "whole in between");
+        let down: Vec<f32> = (0..=12).map(|i| e.at(380.0 + i as f32 * 10.0)).collect();
+        assert!(down.windows(2).all(|w| w[0] > w[1]), "less and less of it, with no step: {down:?}");
+        assert!(down.windows(2).all(|w| w[0] - w[1] < 0.14), "{down:?}");
     }
 
     #[test]

@@ -2,37 +2,61 @@ import SwiftUI
 
 /// The shell: sign-in, or Glass's destinations (Home, Library, Search, Local Files,
 /// Settings) with the persistent player bar. Compact widths get a bottom bar;
-/// regular widths (iPad, large landscape) the desktop's side rail.
+/// regular widths (iPad, large landscape, an unfolded iPhone Duo) the desktop's side
+/// rail, or on a Duo its strip (`StripBar`). It's one shell that changes shape: pages
+/// keep their place when a Duo is folded or unfolded, or an iPad's window is resized.
 struct RootView: View {
     @GlassAccent private var accent
     @Environment(Store.self) private var store
     @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.displayScale) private var scale
+    @Environment(\.strip) private var strip
+    /// The player bar's and the whole app's width, and the crease across them, if there is one.
+    @State private var bar = Space()
+    @State private var all = Space()
+
+    /// The assistant's column, where there's room for one beside the app: an unfolded
+    /// Duo's second page.
+    private var column: CGFloat? {
+        guard store.assistantOpen, hSize == .regular, all.width >= 700 else { return nil }
+        if let f = all.fold, f.upright { return all.width - f.rect.midX }
+        return min(400, all.width * 0.42)
+    }
+
+    /// How a Duo is held, while Glass has all of its screen.
+    private var posture: Posture? {
+        guard strip != nil || all.fold != nil, column == nil, all.width > 0 else { return nil }
+        return Posture.of(CGSize(width: all.width, height: all.height), fold: all.fold)
+    }
 
     var body: some View {
         @Bindable var store = store
-        ZStack {
-            // Album colors everywhere: the wash is behind every page, blooming from the
-            // player bar's cover when the song changes.
-            GlassBackground(wash: Look.shared.albumScope == .everywhere, bloomFrom: UnitPoint(x: 0.1, y: 0.92))
-            if store.account.phase == .signedIn || store.demo {
-                Group {
-                    if hSize == .regular { wide } else { compact }
-                }
-                .accessibilityHidden(store.nowPlayingOpen)
-            } else {
-                SignInView()
+        HStack(spacing: 0) {
+            app
+            if let column {
+                AssistantPanel()
+                    .padding(.leading, all.fold?.bent == true ? (all.fold?.rect.width ?? 0) / 2 : 0)
+                    .frame(width: column)
+                    .background(Look.shared.background.ignoresSafeArea())
+                    .overlay(alignment: .leading) { Rectangle().fill(Look.shared.divider).frame(width: 1).ignoresSafeArea() }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
-            // Now Playing slides up over the app (and can be pulled back down, with the
-            // app showing behind it as it goes).
-            if store.nowPlayingOpen {
-                NowPlayingView()
-                    .transition(.move(edge: .bottom))
-                    .zIndex(10)
-                    .accessibilityAddTraits(.isModal)
-            }
-            ToastView().zIndex(11)
         }
-        .animation(.spring(response: 0.44, dampingFraction: 0.9), value: store.nowPlayingOpen)
+        .animation(.spring(response: 0.4, dampingFraction: 0.92), value: column != nil)
+        .onGeometryChange(for: Space.self) { Space(width: $0.size.width, height: $0.size.height, fold: $0.fold) } action: { all = $0 }
+        .onChange(of: posture, initial: true) { _, p in
+            store.posture = p
+            if p == nil { store.arranging = false }
+        }
+        .background {
+            GeometryReader { g in
+                Color.clear.onChange(of: g.frame(in: .global), initial: true) { _, f in
+                    store.window = f
+                    store.windowScale = scale
+                }
+            }
+            .ignoresSafeArea()
+        }
         .tint(accent)
         .sheet(isPresented: $store.themePanel) {
             ThemePanel().environment(store)
@@ -48,12 +72,14 @@ struct RootView: View {
         }
         .background(SignInSession())
         .background(AssistantSignInSession())
-        // The assistant: the desktop's right panel — a column on iPad, a sheet on iPhone.
-        .inspector(isPresented: $store.assistantOpen) {
-            AssistantPanel().environment(store)
-                .inspectorColumnWidth(min: 320, ideal: 400, max: 480)
-                .presentationDetents([.medium, .large])
+        .background(ElsewhereNotice())
+        // The assistant: the desktop's right panel, a column where there's room and a sheet
+        // where there isn't. (Not the system's inspector: that opens by itself in every app
+        // on an unfolded iPhone Duo.)
+        .sheet(isPresented: Binding(get: { store.assistantOpen && column == nil }, set: { if !$0, column == nil { store.assistantOpen = false } })) {
+            AssistantPanel().environment(store).halfSheet()
         }
+        .overlay { if store.account.phase == .signedIn || store.demo { StripBar() } }
         .sheet(isPresented: $store.commandOpen) { CommandSheet().environment(store) }
         .background { KeyCommands() }
         // ⌘J opens and closes it (desktop ⌘J), with a keyboard attached.
@@ -82,13 +108,50 @@ struct RootView: View {
         }
     }
 
-    private var compact: some View {
-        VStack(spacing: 0) {
-            Tabs()
-            PlayerBar()
-                .padding(.horizontal, 8)
-                .padding(.bottom, 4)
-            NavBar()
+    /// The pages with the player, and Now Playing over them.
+    private var app: some View {
+        ZStack {
+            // Album colors everywhere: the wash is behind every page, blooming from the
+            // player bar's cover when the song changes.
+            GlassBackground(wash: Look.shared.albumScope == .everywhere, bloomFrom: UnitPoint(x: 0.1, y: 0.92))
+            if store.account.phase == .signedIn || store.demo {
+                shell
+                    .accessibilityHidden(store.nowPlayingOpen)
+            } else {
+                SignInView()
+            }
+            // Now Playing slides up over the app (and can be pulled back down, with the
+            // app showing behind it as it goes).
+            if store.nowPlayingOpen {
+                NowPlayingView()
+                    .transition(.move(edge: .bottom))
+                    .zIndex(10)
+                    .accessibilityAddTraits(.isModal)
+            }
+            ToastView().zIndex(11)
+        }
+        .animation(.spring(response: 0.44, dampingFraction: 0.9), value: store.nowPlayingOpen)
+        .frame(minWidth: 0, maxWidth: .infinity)
+    }
+
+    private var shell: some View {
+        let roomy = hSize == .regular, rail = roomy && strip == nil
+        return HStack(spacing: 0) {
+            if rail {
+                Rail()
+                Rectangle().fill(Look.shared.divider).frame(width: 1).ignoresSafeArea()
+            }
+            VStack(spacing: 0) {
+                Tabs()
+                PlayerBar(wide: roomy && bar.width >= 620, volume: bar.width >= 780, fold: bar.fold)
+                    // Never wider than the room there is, whatever it holds: what it holds
+                    // is chosen by that room.
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .onGeometryChange(for: Space.self) { Space(width: $0.size.width, fold: $0.fold) } action: { bar = $0 }
+                    .padding(.horizontal, roomy ? 12 : 8)
+                    .padding(.bottom, roomy || strip != nil ? 8 : 4)
+                if !rail, strip == nil { NavBar() }
+            }
         }
     }
 
@@ -97,17 +160,10 @@ struct RootView: View {
         "\(store.tab)|\(String(describing: store.topRoute))|\(store.assistantOpen)"
     }
 
-    private var wide: some View {
-        HStack(spacing: 0) {
-            Rail()
-            Rectangle().fill(Look.shared.divider).frame(width: 1).ignoresSafeArea()
-            VStack(spacing: 0) {
-                Tabs()
-                PlayerBar(wide: true)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-            }
-        }
+    private struct Space: Equatable, Sendable {
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+        var fold: Fold?
     }
 }
 
@@ -299,10 +355,26 @@ struct Breadcrumb: View {
     }
 }
 
+extension EnvironmentValues {
+    /// This page is shown beside another (the library's detail), which has the navigation bar.
+    @Entry var beside = false
+}
+
 extension View {
     /// Glass's navigation bar: transparent, breadcrumb title, quiet back arrow.
-    func glassNav(_ path: String) -> some View {
-        toolbar {
+    func glassNav(_ path: String) -> some View { modifier(GlassNav(path: path)) }
+}
+
+private struct GlassNav: ViewModifier {
+    @Environment(\.beside) private var beside
+    let path: String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if beside { content } else { bar(content) }
+    }
+
+    private func bar(_ content: Content) -> some View {
+        content.toolbar {
             ToolbarItem(placement: .principal) { Breadcrumb(path: path) }
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 2) {
@@ -321,5 +393,26 @@ extension View {
 struct PageBackground: View {
     var body: some View {
         GlassBackground(wash: Look.shared.albumScope == .everywhere, bloomFrom: UnitPoint(x: 0.1, y: 0.95))
+    }
+}
+
+/// The notice for an account Spotify gives no keys (see `PlaysElsewhere`): why its
+/// music plays on another device, and the Spotify app to open when none is around.
+private struct ElsewhereNotice: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        Color.clear
+            .alert("Spotify won't play this account inside Glass", isPresented: Binding(get: { store.elsewhere != nil }, set: { if !$0 { store.elsewhere = nil } }), presenting: store.elsewhere) { e in
+                if e.device == nil {
+                    Button("Open Spotify") { store.openSpotify() }
+                    // (The song that waits for a device is let go.)
+                    Button("Not now", role: .cancel) { store.core.pause() }
+                } else {
+                    Button("OK", role: .cancel) {}
+                }
+            } message: { e in
+                Text(e.message)
+            }
     }
 }

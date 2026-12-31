@@ -4,7 +4,7 @@ This is librespot-playback 0.8.0 from crates.io (MIT licensed, © the
 librespot contributors, https://github.com/librespot-org/librespot) with
 changes to how local files are played, faster pause and seek, an output that
 stops (no audio callbacks) while paused, a tap for Glass's visualizer, and a
-player that tells a song it can't fetch right now from one that's unavailable. `Cargo.toml` in the app
+player that tells a song it can't fetch right now, or was refused the key for, from one that's unavailable. `Cargo.toml` in the app
 uses it via `[patch.crates-io]`; everything else in librespot is unchanged.
 
 Why: a Spotify playlist stores a local song only as
@@ -67,9 +67,9 @@ Changes (all marked `Glass` in the source):
   restarted. A read of the playing stream that timed out skipped the rest of
   the song the same way.
   - `LoadError`: `Unavailable` (Spotify doesn't offer it to this account, no
-    format, a key Spotify refuses, a local file that isn't here) or `Failed`
-    (a request that failed for any other reason, a key that got no answer, a
-    stream that couldn't be read). Only `Unavailable` is reported as before.
+    format, a local file that isn't here), `Failed` (a request that failed for
+    any other reason, a key that got no answer, a stream that couldn't be
+    read) or `Refused` (below). Only `Unavailable` is reported as before.
   - A load that failed is tried again for up to 6 s (`LOAD_RETRY_FOR`) while
     it keeps failing at once, and an audio key that got no answer is asked for
     three times. After that: the new `PlayerEvent::Failed` (with the
@@ -77,6 +77,24 @@ Changes (all marked `Glass` in the source):
     the song is loaded when its turn comes.
   - A cached file isn't deleted because its key didn't come (upstream took
     "can't be read" for a bad file: a downloaded song lost its file).
+  - A key Spotify refuses ("error audio key 0 1") is `LoadError::Refused` and
+    the new `PlayerEvent::Refused`, which Connect leaves alone like `Failed`.
+    Since late 2025 Spotify has been ending this way of getting keys, account
+    by account (librespot issue 1649; Spotify has said accounts cut off aren't
+    let back in), and it holds keys back for a while from an account that asked
+    for many at once. Upstream read the encrypted file without its key, let
+    the decoder search all of it for audio (seconds, and thousands of
+    warnings), called the song unavailable and went on to the next, which was
+    refused too: a song a second through the whole queue, each request
+    keeping the hold going. Now an Ogg file that doesn't start with `OggS`
+    without its key is refused at once; an account that has been given a key
+    since the app started (`key_granted`, `forget_keys` for another account)
+    asks again after 3 s and 7 s (`KEY_REFUSED_WAITS`) before it's reported;
+    a refused preload says nothing; and a cached file is never deleted over
+    it. What the app does with it: `src/recover.rs` (`Keys`).
+  - In a debug build, keys count as refused while the file named by
+    `GLASS_REFUSE_KEYS` exists (to try the above on an account that gets its
+    keys: the `live_refused_key` test).
   - `DecoderError::Read`: the stream stalled or dropped (as opposed to bad
     data). The player seeks to where the song is, which asks for the missing
     part again, and reads on; if that fails too the song is paused there and

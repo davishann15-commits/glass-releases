@@ -451,9 +451,10 @@ pub struct PlaybackModel {
     pub engine_status: String,
     /// The engine is up: this device can play.
     pub engine_ready: bool,
-    /// Playback here waits for a new engine (after its connection died): Swift asks
-    /// iOS for background time meanwhile, or it would suspend Glass before it resumes.
-    pub reconnecting: bool,
+    /// Something is to play here that doesn't sound yet (its player is being replaced
+    /// after its connection died, or the song is loading): Swift asks iOS for background
+    /// time meanwhile, or it would suspend Glass before it plays.
+    pub waiting_to_sound: bool,
 }
 
 #[derive(uniffi::Record, Clone, PartialEq, Debug)]

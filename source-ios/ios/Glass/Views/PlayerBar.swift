@@ -3,11 +3,22 @@ import SwiftUI
 /// The persistent player (the desktop's floating bar). Compact: cover, title and
 /// artist (or what the DJ is saying), heart, play/pause and next, with a thin
 /// progress line. Tap it for Now Playing. Wide layouts add the desktop's transport,
-/// seek rail, devices, queue, lyrics and volume.
+/// seek rail, devices, queue, lyrics and volume; on an iPhone Duo held like a book the
+/// song is on the left page and the controls on the right.
 struct PlayerBar: View {
     @GlassAccent private var accent
     @Environment(Store.self) private var store
     var wide = false
+    /// Room for the volume as well as the song's title.
+    var volume = true
+    /// The crease across the bar.
+    var fold: Fold?
+
+    /// The song's width when the bar has a page either side of it.
+    private var page: CGFloat? {
+        guard wide, let fold, fold.bent, fold.upright else { return nil }
+        return max(fold.rect.minX - 8, 120)
+    }
 
     var body: some View {
         let look = Look.shared
@@ -29,6 +40,8 @@ struct PlayerBar: View {
                     }
                     Spacer(minLength: 0)
                 }
+                // The heart keeps to the song's page.
+                .frame(width: page.map { $0 - 50 })
                 .contentShape(Rectangle())
                 .onTapGesture { store.nowPlayingOpen = true }
                 .modifier(HorizontalSwipe(left: item == nil ? nil : { store.core.next() }, right: item == nil ? nil : { store.core.previous() }))
@@ -44,10 +57,10 @@ struct PlayerBar: View {
                 .accessibilityAction { store.nowPlayingOpen = true }
                 .accessibilityAction(named: "Next song") { store.core.next() }
                 .accessibilityAction(named: "Previous song") { store.core.previous() }
-                if wide { WideControls() }
-                if let item, item.kind == .track || item.kind == .episode {
-                    HeartButton(uri: item.uri, episode: item.kind == .episode)
-                }
+                if page != nil { heart(item) }
+                if page != nil, let fold { Color.clear.frame(width: max(fold.rect.width - 20, 0), height: 1) }
+                if wide { WideControls(devices: page == nil, volume: page == nil && volume) }
+                if page == nil { heart(item) }
                 if !wide {
                     Button { store.core.togglePlay() } label: {
                         Image(systemName: store.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 20)).foregroundStyle(look.foreground).frame(width: 44, height: 44)
@@ -70,6 +83,14 @@ struct PlayerBar: View {
         }
         .panel()
         .albumTinted()
+    }
+
+    @ViewBuilder private func heart(_ item: NowItem?) -> some View {
+        if let item, item.kind == .track || item.kind == .episode {
+            HeartButton(uri: item.uri, episode: item.kind == .episode)
+        } else if page != nil {
+            Color.clear.frame(width: 40, height: 1)
+        }
     }
 
     private func barHint(_ p: PlaybackModel?) -> String? {
@@ -105,12 +126,15 @@ struct ProgressLine: View {
 /// Transport, seek and side buttons for the wide bar (desktop nowbar center/right).
 struct WideControls: View {
     @Environment(Store.self) private var store
+    /// Left out where there's only half the bar, or a narrow one: Now Playing has them.
+    var devices = true
+    var volume = true
     var body: some View {
         let look = Look.shared
         let p = store.playback
         let episode = p?.item?.kind == .episode
         VStack(spacing: 2) {
-            HStack(spacing: 6) {
+            HStack(spacing: devices ? 6 : 0) {
                 if episode {
                     IconButton(icon: "gobackward.15", size: 16, label: "Back 15 seconds") { store.core.seekBy(deltaMs: -15000) }
                 } else {
@@ -129,10 +153,10 @@ struct WideControls: View {
         }
         .frame(maxWidth: .infinity)
         HStack(spacing: 0) {
-            IconButton(icon: "hifispeaker.2", size: 15, on: !(p?.here ?? true), label: "Devices") { store.nowPlayingView = .devices; store.nowPlayingOpen = true }
-            IconButton(icon: "list.bullet", size: 15, label: "Queue") { store.nowPlayingView = .queue; store.nowPlayingOpen = true }
-            IconButton(icon: "quote.bubble", size: 15, label: "Lyrics") { store.nowPlayingView = .lyrics; store.nowPlayingOpen = true }
-            VolumeRail().frame(width: 110)
+            if devices { IconButton(icon: "hifispeaker.2", size: 15, on: !(p?.here ?? true), label: "Devices") { store.open(.devices) } }
+            IconButton(icon: "list.bullet", size: 15, label: "Queue") { store.open(.queue) }
+            IconButton(icon: "quote.bubble", size: 15, label: "Lyrics") { store.open(.lyrics) }
+            if volume { VolumeRail().frame(width: 110) }
         }
         .foregroundStyle(look.sub)
     }

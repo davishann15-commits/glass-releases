@@ -89,6 +89,17 @@ pub enum CoreEvent {
     },
     /// Open Now Playing (Settings: "Open the now-playing screen when playback starts").
     ShowNowPlaying,
+    /// Spotify doesn't let this account play inside Glass itself (it gives the account
+    /// no keys for Glass's own player), so its songs play on another of its devices,
+    /// with Glass as the remote: say so. `device`: the one it's playing on now (said
+    /// once per account); none is around when there's no name, so offer to open the
+    /// Spotify app, which the song asked for waits for (Pause lets it go; say
+    /// `opening_spotify` when it's opened). `first`: the account hasn't been told why yet;
+    /// after that the Spotify app can be opened without asking.
+    PlaysElsewhere {
+        device: Option<String>,
+        first: bool,
+    },
     /// The assistant: conversation, previews, approvals, models, account.
     Assistant {
         assistant: crate::assistant_app::AssistantModel,
@@ -187,7 +198,7 @@ impl GlassCore {
         crate::platform::install_keychain(if config.demo { None } else { keychain });
         env_logger_init(config.demo);
         crate::viz::install();
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glass-core").enable_all().build().expect("tokio runtime");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("glass-core").enable_all().build().expect("tokio runtime");
         let (sender, rx) = std::sync::mpsc::channel();
         let tx = Tx(sender);
         let (handle, tx2, demo) = (rt.handle().clone(), tx.clone(), config.demo);
@@ -203,6 +214,10 @@ impl GlassCore {
                 app.run(rx);
             })
             .expect("actor thread");
+        #[cfg(debug_assertions)]
+        if let Some(file) = std::env::var_os("GLASS_DO") {
+            take_orders(file.into(), tx.clone());
+        }
         Arc::new(Self { rt, tx, actor: Mutex::new(Some(actor)), demo: config.demo, viz: Default::default() })
     }
 
@@ -296,6 +311,12 @@ impl GlassCore {
     /// From the system's media controls: pause only if playing.
     pub fn pause(&self) {
         self.act(Action::Pause);
+    }
+
+    /// The Spotify app is being opened for the song that waits for it (see
+    /// `CoreEvent::PlaysElsewhere`).
+    pub fn opening_spotify(&self) {
+        self.act(Action::OpeningSpotify);
     }
 
     pub fn next(&self) {
@@ -751,6 +772,12 @@ impl GlassCore {
         self.tx.send(Msg::Interrupted { began, resume });
     }
 
+    /// The network came back, or changed (Wi-Fi to cellular, say): connections made
+    /// before are given up instead of waited on.
+    pub fn network_changed(&self) {
+        self.tx.send(Msg::NetworkChanged);
+    }
+
     pub fn set_accessibility(&self, reduce_motion: bool) {
         crate::window_fx::set_system_reduce_motion(reduce_motion);
     }
@@ -983,4 +1010,44 @@ fn env_logger_init(demo: bool) {
     } else {
         crate::logs::install(crate::paths::documents().join("Logs"), Box::new(Stderr), log::LevelFilter::Info);
     }
+}
+
+/// For stress tests from a script (debug builds only): does what's written to the file
+/// that GLASS_DO names, one order per line, and removes it. `play <context> [<song>]`,
+/// `song <uri>...`, `toggle`, `resume`, `pause`, `next`, `previous`, `seek <ms>`,
+/// `volume <0-1>`, `front`, `back`, `network`, `interrupt`, `interrupted`.
+#[cfg(debug_assertions)]
+fn take_orders(file: std::path::PathBuf, tx: Tx) {
+    // A relative path is inside the app's Documents folder (e.g. GLASS_DO=orders.txt).
+    let file = if file.is_absolute() { file } else { crate::paths::documents().join(file) };
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let Ok(orders) = std::fs::read_to_string(&file) else { continue };
+            let _ = std::fs::remove_file(&file);
+            for order in orders.lines() {
+                log::info!("GLASS_DO: {order}");
+                let mut words = order.split_whitespace().map(str::to_string);
+                let first = words.next().unwrap_or_default();
+                let mut rest: Vec<String> = words.collect();
+                tx.send(match first.as_str() {
+                    "play" if !rest.is_empty() => Msg::Act(Action::PlayContext { context: rest.remove(0), track: rest.pop() }),
+                    "song" => Msg::Act(Action::PlayUris { uris: rest, index: 0 }),
+                    "toggle" => Msg::Act(Action::TogglePlay),
+                    "resume" => Msg::Act(Action::Play),
+                    "pause" => Msg::Act(Action::Pause),
+                    "next" => Msg::Act(Action::Next),
+                    "previous" => Msg::Act(Action::Prev),
+                    "seek" => Msg::Act(Action::Seek(rest.first().and_then(|n| n.parse().ok()).unwrap_or(0))),
+                    "front" => Msg::Foreground(true),
+                    "back" => Msg::Foreground(false),
+                    "volume" => Msg::Act(Action::Volume(rest.first().and_then(|n| n.parse().ok()).unwrap_or(0.0))),
+                    "network" => Msg::NetworkChanged,
+                    "interrupt" => Msg::Interrupted { began: true, resume: false },
+                    "interrupted" => Msg::Interrupted { began: false, resume: true },
+                    _ => continue,
+                });
+            }
+        }
+    });
 }

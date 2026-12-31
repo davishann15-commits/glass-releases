@@ -12,7 +12,11 @@ struct PageScreen: View {
         let look = Look.shared
         let page = store.page(route)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: look.sp(1.5)) {
+            // Not a lazy stack: it guesses its height from its children's average, and a page
+            // has a few very different ones (a block of songs, a search field, a shelf). While
+            // it was guessing, anything redrawn in it could set it laying itself out without
+            // end, and the app froze. What's long in a page (shelves, grids) is lazy itself.
+            VStack(alignment: .leading, spacing: look.sp(1.5)) {
                 if case .home = route { HomeTop() }
                 if let h = page?.header { PageHeader(header: h, route: route) }
                 switch page?.state {
@@ -31,6 +35,7 @@ struct PageScreen: View {
                     if let page { BlocksView(page: page) }
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 40)
@@ -101,19 +106,57 @@ struct HomeTop: View {
     }
 }
 
-/// "library_": a title with the terminal's blinking cursor (steady with Reduce Motion).
+/// "library_": a title with the terminal's blinking cursor (steady with Reduce Motion, and
+/// after a title too long for one line).
 struct BlinkTitle: View {
     @GlassAccent private var accent
     let text: String
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.6)) { ctx in
-            let on = reduce || Int(ctx.date.timeIntervalSinceReferenceDate / 0.6) % 2 == 0
-            (Text(text) + Text("_").foregroundColor(on ? accent : .clear))
-                .gFont(34).foregroundStyle(Look.shared.foreground)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Text(text).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Text("_").hidden()
+                    .overlay { Cursor(size: 34 * Look.shared.scale * unit, color: UIColor(accent), still: reduce) }
+                    .accessibilityHidden(true)
+            }
+            (Text(text) + Text("_").foregroundColor(accent))
+                .accessibilityLabel(text)
+                .accessibilityAddTraits(.isHeader)
         }
-        .accessibilityLabel(text)
-        .accessibilityAddTraits(.isHeader)
+        .gFont(34).foregroundStyle(Look.shared.foreground)
+    }
+
+    @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
+
+    /// Blinked by the system, not by redrawing on a timer (see `PlayingBars`).
+    private struct Cursor: UIViewRepresentable {
+        let size: CGFloat
+        let color: UIColor
+        let still: Bool
+
+        func makeUIView(context: Context) -> UILabel {
+            let v = UILabel()
+            v.text = "_"
+            return v
+        }
+
+        func updateUIView(_ v: UILabel, context: Context) {
+            v.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+            v.textColor = color
+            if still {
+                v.layer.removeAnimation(forKey: "blink")
+            } else if v.layer.animation(forKey: "blink") == nil {
+                let blink = CAKeyframeAnimation(keyPath: "opacity")
+                blink.values = [1, 0]
+                blink.keyTimes = [0, 0.5, 1]
+                blink.calculationMode = .discrete
+                blink.duration = 1.2
+                blink.repeatCount = .infinity
+                blink.isRemovedOnCompletion = false
+                v.layer.add(blink, forKey: "blink")
+            }
+        }
     }
 }
 
@@ -210,7 +253,7 @@ struct LinkLine: View {
                             .buttonStyle(.plain)
                             .frame(minHeight: 32)
                     } else {
-                        Text(l.name).gFont(13).foregroundStyle(look.foreground)
+                        Text(l.name).gFont(13).foregroundStyle(look.foreground).frame(minHeight: 32)
                     }
                 }
             }
@@ -219,6 +262,8 @@ struct LinkLine: View {
                     if !links.isEmpty { Text("•").gFont(12).foregroundStyle(look.muted) }
                     Text(meta).gFont(12.5).foregroundStyle(look.sub)
                 }
+                // As tall as the links, so they share a line.
+                .frame(minHeight: links.isEmpty ? nil : 32)
             }
         }
     }
@@ -231,17 +276,29 @@ struct ActionRow: View {
     let route: Route
 
     var body: some View {
+        // Shuffle without its name where the row is short (an artist's, on a folded Duo).
+        ViewThatFits(in: .horizontal) {
+            row(short: false)
+            row(short: true)
+        }
+    }
+
+    private func row(short: Bool) -> some View {
         let look = Look.shared
         let h = header
         let here = store.isPlayingContext(h.uri)
         let playing = here && store.isPlaying
-        HStack(spacing: 6) {
+        return HStack(spacing: 6) {
             if h.canPlay {
                 BracketButton(title: playing ? "pause" : "play", icon: playing ? "pause.fill" : "play.fill", primary: true) { play() }
             }
             if h.canShuffle {
                 let on = store.playback?.shuffle ?? false
-                BracketButton(title: on ? "shuffle on" : "shuffle", icon: "shuffle") { store.core.setShuffle(on: !on) }
+                if short {
+                    IconButton(icon: "shuffle", size: 17, on: on, label: on ? "shuffle on" : "shuffle") { store.core.setShuffle(on: !on) }
+                } else {
+                    BracketButton(title: on ? "shuffle on" : "shuffle", icon: "shuffle") { store.core.setShuffle(on: !on) }
+                }
             }
             Spacer(minLength: 0)
             switch h.save {

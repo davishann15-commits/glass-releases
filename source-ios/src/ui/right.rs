@@ -283,7 +283,11 @@ fn device_icon(kind: &str) -> Icon {
 
 pub(super) fn devices(app: &mut App, ui: &mut Ui) {
     let own = app.engine_device().map(str::to_string);
-    let list: Vec<Value> = app.devices.as_ref().map(|d| model::arr(d, "devices").to_vec()).unwrap_or_default();
+    let mut list: Vec<Value> = app.devices.as_ref().map(|d| model::arr(d, "devices").to_vec()).unwrap_or_default();
+    // (Spotify lists this computer for a while after it stopped being a device.)
+    if app.elsewhere {
+        list.retain(|d| Some(s(d, "id")) != app.own_device.as_deref());
+    }
     let active = list.iter().find(|d| model::b(d, "is_active")).cloned();
 
     theme::card().show(ui, |ui| {

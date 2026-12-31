@@ -7,6 +7,10 @@ import Observation
 @Observable
 @MainActor
 final class Store {
+    /// The app's store, for what the system makes itself and SwiftUI can't hand it to
+    /// (the CarPlay scene).
+    private(set) static weak var shared: Store?
+
     let core: GlassCore
     let demo: Bool
 
@@ -31,6 +35,9 @@ final class Store {
     var share: ShareModel?
     /// The system's side of each playback change (audio session, lock screen, volume).
     @ObservationIgnored var onPlayback: ((PlaybackModel) -> Void)?
+    /// After every event from the core, for what follows along outside the app's views
+    /// (the car, the widgets and the Live Activity).
+    @ObservationIgnored var onEvent: (() -> Void)?
     /// Another device's Local Files, while its page is open.
     var deviceLibrary: DeviceLibraryModel?
     /// Add to Apple Music: the pairing file, a run's progress, its result.
@@ -56,11 +63,25 @@ final class Store {
     /// The theme panel (desktop ⌘T): theme.toml's [theme], [lyrics] and [visualizer].
     var themePanel = false
     var nowPlayingView: NowPlayingPane = .lyrics
+    /// How this iPhone Duo is held. Nil on everything else, and while the assistant's column
+    /// takes half of the screen.
+    var posture: Posture?
+    /// `coverOnly` where there's no posture to remember it for.
+    var coverOnlyHere = false
+    /// Now Playing's pieces are being dragged and resized (iPhone Duo).
+    var arranging = false
+    /// The pieces on Now Playing, where it's an arrangement of them (`Board`).
+    var pieces: Set<NowPiece>?
     /// A modal sheet the app shows (dialogs ported from the desktop's modals).
     var sheet: SheetKind?
     /// "Add local files…" is choosing files for this.
     var addFilesTarget: FileTarget?
     var confirm: Confirm?
+    /// Spotify doesn't let this account play inside Glass itself: say so (see
+    /// `CoreEvent.playsElsewhere`).
+    var elsewhere: PlaysElsewhere?
+    /// When Glass last opened the Spotify app for a song.
+    @ObservationIgnored var spotifyOpened: Date?
     /// Sign-in requested by the core: SignInSession presents it.
     var signInRequest: SignInRequest?
 
@@ -80,6 +101,9 @@ final class Store {
     // Settings screen state.
     var settingsQuery = ""
 
+    /// The window Glass is in and its pixels per point, kept by `RootView`.
+    @ObservationIgnored var window: CGRect = .zero
+    @ObservationIgnored var windowScale: CGFloat = 3
     private var subscriptions: [String: Int] = [:]
     private var pendingSaved: Set<String> = []
     private var savedFlush: Task<Void, Never>?
@@ -94,16 +118,77 @@ final class Store {
         let listener = Listener()
         core = GlassCore(config: config, listener: listener, keychain: demo ? nil : KeychainStore(), translator: AppleTranslator.onThisSystem)
         listener.store = self
+        Store.shared = self
+    }
+
+    // MARK: lyrics on screen
+
+    /// Whether Glass is in front on the phone, and on the car's screen.
+    @ObservationIgnored private var phoneInFront = true
+    @ObservationIgnored private var carInFront = false
+
+    /// Glass came to the front, or left it, on the phone or in the car. The core
+    /// counts as in front while it's showing on either: locked in a pocket with the
+    /// lyrics on the car's screen is in front.
+    func inFront(phone: Bool? = nil, car: Bool? = nil) {
+        if let phone { phoneInFront = phone }
+        if let car { carInFront = car }
+        core.setForeground(foreground: phoneInFront || carInFront)
+    }
+
+    /// How many places show lyrics now (the lyrics pane, the car's screen).
+    @ObservationIgnored private var lyricsShown = 0
+
+    /// A place that shows lyrics came on screen, or left. The core looks lyrics up
+    /// only while there is one.
+    func showsLyrics(_ on: Bool) {
+        lyricsShown = max(lyricsShown + (on ? 1 : -1), 0)
+        core.lyricsVisible(visible: lyricsShown > 0)
+    }
+
+    // MARK: what's up next
+
+    /// The panels on screen, as the core needs to know them (it asks Spotify for the
+    /// queue and the devices only while they show).
+    @ObservationIgnored private var panels = (queue: false, devices: false, nowPlaying: false)
+    @ObservationIgnored private var glimpse: Task<Void, Never>?
+
+    func shows(queue: Bool, devices: Bool, nowPlaying: Bool) {
+        panels = (queue, devices, nowPlaying)
+        tellPanels()
+    }
+
+    /// Asks for the queue once, without its panel (a widget or the car shows it).
+    func glimpseQueue() {
+        glimpse?.cancel()
+        glimpse = Task { @MainActor in
+            // After a song change Spotify's answer is behind for a moment.
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            core.setPanels(queue: true, devices: panels.devices, nowPlaying: panels.nowPlaying)
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            glimpse = nil
+            tellPanels()
+        }
+    }
+
+    private func tellPanels() {
+        core.setPanels(queue: panels.queue, devices: panels.devices, nowPlaying: panels.nowPlaying)
     }
 
     // MARK: events
 
     func apply(_ e: CoreEvent) {
+        defer { onEvent?() }
         switch e {
         case let .account(account):
             self.account = account
         case let .playback(playback):
             if playback.item?.uri != self.playback?.item?.uri { prefetchCovers(playback.item) }
+            // The song that waited for a device to play on found one: the notice that
+            // offered to open Spotify has nothing left to ask.
+            if elsewhere?.device == nil, playback.isPlaying, self.playback?.isPlaying == false { elsewhere = nil }
             self.playback = playback
             // Here, not in a view: views don't update while Glass is in the background,
             // and the lock screen, audio session and volume must follow every change.
@@ -112,7 +197,7 @@ final class Store {
             self.queue = queue
             // The next songs' covers, at Now Playing's and the player bar's sizes.
             for (i, url) in queue.prefetch.enumerated() {
-                ImageCache.shared.prefetch(url, px: i % 2 == 0 ? Store.nowPlayingArtPx : Store.barArtPx)
+                ImageCache.shared.prefetch(url, px: i % 2 == 0 ? nowPlayingArtPx : barArtPx)
             }
         case let .devices(devices):
             self.devices = devices
@@ -133,6 +218,14 @@ final class Store {
             }
         case .showNowPlaying:
             nowPlayingOpen = true
+        case let .playsElsewhere(device, first):
+            // Once someone knows why, Play goes straight to Spotify. (Not right after it was
+            // opened: whoever came back before the song started would be sent there again.)
+            if device == nil, !first, UIApplication.shared.applicationState == .active, spotifyOpened.map({ Date.now.timeIntervalSince($0) > 60 }) ?? true {
+                openSpotify()
+            } else {
+                elsewhere = PlaysElsewhere(device: device)
+            }
         case let .lyrics(lyrics):
             self.lyrics = lyrics
         case let .share(share):
@@ -301,9 +394,15 @@ final class Store {
         guard index < rows.count else { return }
         let r = rows[index]
         if isCurrent(r.uri) { core.togglePlay(); return }
-        if r.kind == .localFile, let path = r.path {
-            let paths = rows.compactMap { $0.kind == .localFile ? $0.path : nil }
-            core.playLocal(paths: paths, start: UInt32(paths.firstIndex(of: path) ?? 0))
+        if r.kind == .localLink || r.kind == .localFile {
+            guard let path = r.path, r.playable else { return }
+            if r.kind == .localFile {
+                let paths = rows.compactMap { $0.kind == .localFile ? $0.path : nil }
+                core.playLocal(paths: paths, start: UInt32(paths.firstIndex(of: path) ?? 0))
+            } else {
+                // A local file detected inside a Spotify playlist plays with the local player.
+                core.playLocal(paths: [path], start: 0)
+            }
             return
         }
         if !context.isEmpty {
@@ -365,6 +464,38 @@ struct Toast: Equatable {
 }
 
 /// A question before something that can't be undone (desktop `Modal::Confirm`).
+/// Spotify gives this account no keys for Glass's own player, so its songs play on
+/// another of its devices with Glass as the remote. `device`: the one it's playing
+/// on; nil when none is around and the Spotify app has to be opened first.
+struct PlaysElsewhere: Identifiable {
+    let id = UUID()
+    let device: String?
+
+    var message: String {
+        let why = "Spotify has stopped letting some accounts play in players like the one built into Glass, and this account is one of them."
+        if let device {
+            return "\(why)\n\nYour music now plays on \(device), with Glass as its remote. Lyrics, the queue and everything else work as before."
+        }
+        return "\(why)\n\nGlass can still run the show: open Spotify on this iPhone, come back, and your song starts there with Glass as its remote. Or pick another device in Devices."
+    }
+}
+
+extension Store {
+    /// Brings up the Spotify app, so there's a device for the waiting song to play on.
+    func openSpotify() {
+        guard let url = URL(string: "spotify:") else { return }
+        spotifyOpened = .now
+        core.openingSpotify()
+        UIApplication.shared.open(url) { [weak self] opened in
+            guard !opened else { return }
+            // (The song goes on waiting, for the device that gets picked.)
+            Task { @MainActor in
+                self?.show(toast: "Spotify isn't on this iPhone. Pick another device in Devices.")
+            }
+        }
+    }
+}
+
 struct Confirm: Identifiable {
     let id = UUID()
     let title: String
@@ -433,13 +564,14 @@ extension Store {
 }
 
 extension Store {
-    /// Now Playing's large cover and the player bar's, in pixels on this screen.
-    static var nowPlayingArtPx: CGFloat { min(UIScreen.main.bounds.width - 40, 460) * UIScreen.main.scale }
-    static var barArtPx: CGFloat { 56 * UIScreen.main.scale }
+    /// Now Playing's large cover and the player bar's, in pixels in the window as it is now
+    /// (it changes size: a Duo unfolds, an iPad's window is dragged).
+    var nowPlayingArtPx: CGFloat { min(max(window.width - 40, 320), 460) * windowScale }
+    var barArtPx: CGFloat { 56 * windowScale }
 
     /// The playing song's covers, fetched as soon as it's known (before Now Playing opens).
     func prefetchCovers(_ item: NowItem?) {
-        ImageCache.shared.prefetch(item?.imageSmall, px: Store.barArtPx)
-        ImageCache.shared.prefetch(item?.image, px: Store.nowPlayingArtPx)
+        ImageCache.shared.prefetch(item?.imageSmall, px: barArtPx)
+        ImageCache.shared.prefetch(item?.image, px: nowPlayingArtPx)
     }
 }

@@ -228,7 +228,8 @@ final class GlassUITests: XCTestCase {
 
     /// The theme manager: a preset, a lyrics choice and album colors everywhere apply.
     func testThemeManager() {
-        launch(["-route", "settings"])
+        // (Where album colors apply starts as on a new iPhone, whatever an earlier run chose.)
+        launch(["-route", "settings", "-albumColorsScope", "default"])
         let search = app.textFields["Search in Settings"].firstMatch
         waitFor(search)
         search.tap()
@@ -255,7 +256,15 @@ final class GlassUITests: XCTestCase {
         XCTAssertTrue(left.isSelected, "lyrics align = left was saved")
         shot("theme-2-lyrics-left")
         tapWhenReady(app.buttons["album"].firstMatch)
+        // Everywhere from the start; kept to Now Playing by choice, and back.
         let everywhere = app.buttons["everywhere"].firstMatch
+        waitFor(everywhere)
+        XCTAssertTrue(everywhere.isSelected, "album colors apply everywhere by default")
+        tapWhenReady(app.buttons["Now Playing"].firstMatch)
+        // (A keyboard shortcut's hidden button has the same label, and is never selected.)
+        let nowPlaying = app.buttons.matching(NSPredicate(format: "label == 'Now Playing' AND selected == true")).firstMatch
+        XCTAssertTrue(nowPlaying.waitForExistence(timeout: 5), "album colors kept to Now Playing")
+        XCTAssertFalse(everywhere.isSelected)
         tapWhenReady(everywhere)
         let on = Date().addingTimeInterval(5)
         while !everywhere.isSelected && Date() < on { usleep(200_000) }
@@ -263,7 +272,6 @@ final class GlassUITests: XCTestCase {
         sleep(2)
         shot("theme-3-album-everywhere")
         // Back to the defaults for the next tests.
-        tapWhenReady(app.buttons["Now Playing"].firstMatch)
         tapWhenReady(app.buttons["lyrics"].firstMatch)
         tapWhenReady(app.buttons["center"].firstMatch)
         tapWhenReady(app.buttons["colors"].firstMatch)
@@ -287,13 +295,30 @@ final class GlassUITests: XCTestCase {
         while bar.label != first && Date() < back { usleep(200_000) }
         XCTAssertEqual(bar.label, first, "swiping right went back")
         bar.swipeUp()
-        waitFor(text("now-playing"))
+        let close = app.buttons["Close Now Playing"].firstMatch
+        waitFor(close)
         shot("gesture-now-playing-open")
-        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+        // The row the close button is in, whatever else the layout has there.
+        let top = close.coordinate(withNormalizedOffset: CGVector(dx: 3.2, dy: 0.5))
         top.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)), withVelocity: .default, thenHoldForDuration: 0)
         let closed = Date().addingTimeInterval(5)
-        while text("now-playing").exists && Date() < closed { usleep(200_000) }
-        XCTAssertFalse(text("now-playing").exists, "pulling Now Playing down closed it")
+        while close.exists && Date() < closed { usleep(200_000) }
+        XCTAssertFalse(close.exists, "pulling Now Playing down closed it")
+    }
+
+    /// Slow drags up and down every long list, with a song playing and the titles' cursors
+    /// blinking: a view redrawing on a timer in a lazy list could freeze the app (iOS 26).
+    func testListsKeepScrolling() {
+        for route in ["playlist", "library", "home", "settings", "local"] {
+            launch(["-route", route])
+            let bar = app.descendants(matching: .any)["player-bar"].firstMatch
+            waitFor(bar)
+            for (from, to) in [(0.7, 0.45), (0.7, 0.4), (0.65, 0.5), (0.7, 0.3), (0.4, 0.65), (0.35, 0.7)] {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)), withVelocity: .slow, thenHoldForDuration: 0.7)
+            }
+            XCTAssertTrue(bar.isHittable, "\(route) still answers")
+            app.terminate()
+        }
     }
 
     /// A song swiped left is queued, not played; vertical scrolling still works.

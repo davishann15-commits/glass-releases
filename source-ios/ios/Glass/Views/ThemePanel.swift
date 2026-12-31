@@ -126,17 +126,29 @@ private struct ThemePreview: View {
 /// Shows a value without writing it (while dragging).
 @MainActor private func previewValue(_ store: Store, _ key: String, _ value: String) { store.core.previewThemeValue(key: key, value: value) }
 
-private struct ColorsTab: View {
-    @Environment(Store.self) private var store
-    @State private var more = false
-
-    static let presets: [(String, [String])] = [
+/// The ready-made color sets: background, foreground, accent, border. (Also in the
+/// car's Look list.)
+enum ThemePresets {
+    static let all: [(String, [String])] = [
         ("glass", ["#0F1115", "#E9E4DC", "#4F83A3", "#090A0B"]),
         ("midnight", ["#0B1020", "#DCE3F2", "#7AA2F7", "#05070F"]),
         ("ember", ["#160F0D", "#F1E4D8", "#D89B7A", "#0A0605"]),
         ("moss", ["#0E1411", "#E2EAD9", "#8FB573", "#060A07"]),
         ("rose", ["#150E14", "#F0E2EA", "#D27A9E", "#0A0609"]),
     ]
+
+    @MainActor static func apply(_ colors: [String], to store: Store) {
+        for (k, v) in zip(["theme.background", "theme.foreground", "theme.accent", "theme.border"], colors) { store.core.setThemeValue(key: k, value: v) }
+    }
+
+    static func isOn(_ colors: [String], in theme: ThemeModel) -> Bool {
+        theme.accent.uppercased() == colors[2] && theme.background.uppercased() == colors[0]
+    }
+}
+
+private struct ColorsTab: View {
+    @Environment(Store.self) private var store
+    @State private var more = false
 
     var body: some View {
         let look = Look.shared
@@ -145,9 +157,9 @@ private struct ColorsTab: View {
                 Caps(text: "presets")
                 ScrollView(.horizontal) {
                     HStack(spacing: 10) {
-                        ForEach(Self.presets, id: \.0) { name, c in
+                        ForEach(ThemePresets.all, id: \.0) { name, c in
                             Button {
-                                for (k, v) in zip(["theme.background", "theme.foreground", "theme.accent", "theme.border"], c) { setValue(store, k, v) }
+                                ThemePresets.apply(c, to: store)
                             } label: {
                                 VStack(spacing: 4) {
                                     ZStack(alignment: .bottomTrailing) {
@@ -155,7 +167,7 @@ private struct ColorsTab: View {
                                             .overlay(Text("Aa").gFont(13).foregroundStyle(Color(css: c[1]) ?? .white))
                                         Circle().fill(Color(css: c[2]) ?? .blue).frame(width: 12, height: 12).padding(5)
                                     }
-                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(t.accent.uppercased() == c[2] && t.background.uppercased() == c[0] ? look.accent : look.divider, lineWidth: 1.5))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ThemePresets.isOn(c, in: t) ? look.accent : look.divider, lineWidth: 1.5))
                                     Text(name).gFont(11).foregroundStyle(look.sub)
                                 }
                             }
@@ -231,7 +243,7 @@ private struct AlbumTab: View {
                 }
                 Text(look.albumScope == .everywhere
                     ? "The whole app takes the album's colors: every page, the player bar, Now Playing. When the song changes, the new colors bloom out from the artwork over 1.4 s."
-                    : "Now Playing and the player bar take the album's colors, as on the desktop; the rest keeps the theme's. When the song changes, the new colors bloom out from the artwork over 1.4 s.")
+                    : "Now Playing and the player bar take the album's colors; the rest keeps the theme's. When the song changes, the new colors bloom out from the artwork over 1.4 s.")
                     .gFont(11.5).foregroundStyle(look.muted)
                 if let a = look.album {
                     HStack(spacing: 8) {

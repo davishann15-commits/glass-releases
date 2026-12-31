@@ -22,7 +22,12 @@ static RING: Mutex<Ring> = Mutex::new(Ring { data: [0.0; N], pos: 0, rate: 44_10
 
 /// Starts receiving played audio. Call once at startup.
 pub fn install() {
+    #[cfg(not(glass_mobile))]
     librespot_playback::tap::set(Box::new(push));
+    // On iOS the played audio comes from rustify-audio's output; its tap
+    // covers Spotify songs, local files and the DJ's voice.
+    #[cfg(glass_mobile)]
+    rustify_audio::tap::set(Box::new(push));
 }
 
 /// Demo mode only: something for the visualizer to show without real audio.

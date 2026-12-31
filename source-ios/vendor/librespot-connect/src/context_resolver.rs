@@ -16,6 +16,9 @@ use std::{
 use thiserror::Error as ThisError;
 use tokio::time::Instant;
 
+/// Glass: the context of songs played as a plain list (see `load_context_from_tracks`).
+pub(super) const SONG_LIST_URI: &str = "spotify:web-api";
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 enum Resolve {
     Uri(String),
@@ -75,6 +78,14 @@ impl ResolveContext {
         // it's important to call this always, or at least for every ResolveContext
         // otherwise we might not even check if we need to fallback and just use the fallback uri
         match self.resolve {
+            // Glass: a plain list of songs has no context to find similar songs for
+            // (Spotify answers 400 for its placeholder, so the music stopped at the
+            // list's end, autoplay or not). The song it ends with, the fallback, has.
+            Resolve::Uri(ref uri)
+                if self.update == ContextType::Autoplay && uri == SONG_LIST_URI =>
+            {
+                None
+            }
             Resolve::Uri(ref uri) => ConnectState::valid_resolve_uri(uri),
             Resolve::Context(ref ctx) => {
                 ConnectState::find_valid_uri(ctx.uri.as_deref(), ctx.pages.first())
@@ -370,4 +381,24 @@ async fn lexicon_session(session: &Session, url: &str) -> Result<Context, Error>
     // Later pages come as a page on its own.
     let page = protobuf_json_mapping::parse_from_str_with_options::<librespot_protocol::context_page::ContextPage>(&json, &options)?;
     Ok(Context { pages: vec![page], ..Default::default() })
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    /// Glass: what follows a list of songs is found from a song, not from the list's
+    /// placeholder; a playlist is still asked for itself.
+    #[test]
+    fn autoplay_after_a_list_of_songs() {
+        let next = |uri: &str, update| {
+            ResolveContext::from_uri(uri, "spotify:track:last", update, ContextAction::Replace)
+        };
+        let after_songs = next(SONG_LIST_URI, ContextType::Autoplay);
+        assert_eq!(after_songs.resolve_uri(), Some("spotify:track:last"));
+        assert_eq!(after_songs.context_uri(), SONG_LIST_URI);
+        let after_playlist = next("spotify:playlist:p", ContextType::Autoplay);
+        assert_eq!(after_playlist.resolve_uri(), Some("spotify:playlist:p"));
+        assert_eq!(next(SONG_LIST_URI, ContextType::Default).resolve_uri(), Some(SONG_LIST_URI));
+    }
 }

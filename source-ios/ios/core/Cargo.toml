@@ -1,6 +1,6 @@
 [package]
 name = "glass-core"
-version = "1.0.0-beta.24"
+version = "1.0.0-beta.25"
 edition = "2024"
 description = "Glass for iOS: the shared Rust core (Spotify, playback, lyrics, local music, sharing, assistant) behind the SwiftUI app"
 license = "MIT"
@@ -21,20 +21,29 @@ crate-type = ["staticlib", "lib"]
 [dependencies]
 uniffi = "0.32"
 librespot-core = "0.8"
-librespot-playback = { version = "0.8", features = ["rodio-backend"] }
-librespot-connect = "0.8"
 librespot-oauth = "0.8"
 librespot-metadata = "0.8"
 librespot-protocol = "0.8"
 librespot-audio = "0.8"
+# Rustify's playback stack (vendored in vendor/rustify): PlayPlay key derivation and
+# stream fetching, Symphonia decoding, the audio thread's blend/EQ/limiter output, and
+# the queue/player service. Glass's iOS engine is built on these instead of librespot's
+# player and Connect stack.
+rustify-core = { path = "../../vendor/rustify/rustify-core" }
+rustify-audio = { path = "../../vendor/rustify/rustify-audio" }
+rustify-player = { path = "../../vendor/rustify/rustify-player" }
 protobuf = "3.7"
+# Rustify Connect receiver (ios/core/src/rustify_connect).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+ring = "0.17"
+flate2 = "1"
 http = "1"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-flac", "symphonia-ogg", "symphonia-vorbis", "symphonia-isomp4", "symphonia-aac", "symphonia-alac", "symphonia-wav", "symphonia-pcm", "symphonia-aiff"] }
+# (No rodio on iOS: local files and the DJ's voice use rustify-audio's cpal player too.)
 lofty = "0.25"
 biquad = "0.6"
 log = "0.4"
@@ -79,6 +88,7 @@ rsa = "0.9"
 
 [build-dependencies]
 autotools = "0.2.6"
+protobuf-codegen = "3.7"
 
 [profile.dev]
 # Keeps target/ small (debug info and incremental state are most of a debug
@@ -96,6 +106,6 @@ strip = "debuginfo"
 opt-level = 3
 
 [patch.crates-io]
-librespot-playback = { path = "../../vendor/librespot-playback" }
-librespot-connect = { path = "../../vendor/librespot-connect" }
 librespot-core = { path = "../../vendor/librespot-core" }
+# Rustify carries a fix in the Vorbis decoder (the clamp at the end of its DSP).
+symphonia-codec-vorbis = { path = "../../vendor/rustify/vendor/symphonia-codec-vorbis" }

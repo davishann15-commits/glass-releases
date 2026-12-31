@@ -561,6 +561,7 @@ impl eframe::egui::load::BytesLoader for CoverLoader {
     }
 }
 
+#[cfg(not(glass_mobile))]
 /// A minimal queue player for local files.
 pub struct LocalPlayer {
     /// The output; `sink` plays into its mixer. Let go after a while paused
@@ -581,6 +582,7 @@ pub struct LocalPlayer {
     queued: usize,
 }
 
+#[cfg(not(glass_mobile))]
 impl LocalPlayer {
     pub fn new() -> Option<Self> {
         let stream = open_output()?;
@@ -807,10 +809,241 @@ impl LocalPlayer {
     }
 }
 
+#[cfg(not(glass_mobile))]
 fn open_output() -> Option<rodio::OutputStream> {
     let mut stream = rodio::OutputStreamBuilder::open_default_stream().ok()?;
     stream.log_on_drop(false);
     Some(stream)
+}
+
+/// A minimal queue player for local files, on rustify-audio's cpal/AVAudioSession
+/// output (the same output stack Spotify songs use on iOS). Each file is decoded
+/// by rustify-audio's Symphonia `StreamDecoder`, including FLAC/MP3/AAC/WAV/ALAC.
+#[cfg(glass_mobile)]
+pub struct LocalPlayer {
+    player: Option<rustify_audio::Player>,
+    paused: bool,
+    paused_at: Option<Instant>,
+    resume_at: u64,
+    pub queue: Arc<Vec<LocalTrack>>,
+    pub index: usize,
+    pub active: bool,
+    volume: f32,
+    queued: usize,
+}
+
+#[cfg(glass_mobile)]
+impl LocalPlayer {
+    pub fn new() -> Option<Self> {
+        Some(Self { player: None, paused: false, paused_at: None, resume_at: 0, queue: Arc::default(), index: 0, active: false, volume: 1.0, queued: 0 })
+    }
+
+    pub fn path_playing(&self) -> Option<PathBuf> {
+        self.current().map(|t| t.path.clone())
+    }
+
+    pub fn current(&self) -> Option<&LocalTrack> {
+        if self.active { self.queue.get(self.index) } else { None }
+    }
+
+    pub fn play(&mut self, queue: Arc<Vec<LocalTrack>>, index: usize) {
+        self.queue = queue;
+        self.index = index;
+        self.queued = 0;
+        self.resume_at = 0;
+        self.start_current();
+    }
+
+    fn start_current(&mut self) {
+        self.player = None;
+        self.paused = false;
+        self.paused_at = None;
+        self.active = false;
+        while let Some(t) = self.queue.get(self.index) {
+            if let Ok(dec) = rustify_audio::StreamDecoder::file(&t.path) {
+                let duration_ms = dec.duration_ms();
+                let title = if t.artist.is_empty() { t.title.clone() } else { format!("{} - {}", t.artist, t.title) };
+                match rustify_audio::Player::play_decoder(dec, duration_ms, None, Arc::new(rustify_audio::EqShared::new()), self.volume, &title) {
+                    Ok(p) => {
+                        self.player = Some(p);
+                        self.active = true;
+                        return;
+                    }
+                    Err(e) => log::warn!("can't play {}: {e}", t.path.display()),
+                }
+            } else {
+                log::warn!("can't play {}", t.path.display());
+            }
+            self.index += 1;
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.active && self.player.is_some() && !self.paused && !self.player.as_ref().is_some_and(|p| p.is_finished())
+    }
+
+    /// The system output changed: carry on from the same spot on the new route
+    /// (paused if it was paused).
+    pub fn follow_output(&mut self) {
+        if !self.active {
+            return;
+        }
+        let (pos, was_paused) = (self.position_ms(), self.paused);
+        self.start_current();
+        self.seek(pos);
+        if was_paused {
+            if let Some(p) = self.player.as_ref() {
+                p.pause();
+            }
+            self.paused = true;
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    pub fn enqueue(&mut self, tracks: Vec<LocalTrack>, next: bool) -> usize {
+        let n = tracks.len();
+        if next && self.active {
+            let at = (self.index + 1).min(self.queue.len());
+            Arc::make_mut(&mut self.queue).splice(at..at, tracks);
+        } else {
+            Arc::make_mut(&mut self.queue).extend(tracks);
+        }
+        n
+    }
+
+    pub fn queue_songs(&mut self, tracks: Vec<LocalTrack>) -> usize {
+        let n = tracks.len();
+        let at = (self.index + 1 + self.queued).min(self.queue.len());
+        Arc::make_mut(&mut self.queue).splice(at..at, tracks);
+        self.queued += n;
+        n
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queued.min(self.queue.len().saturating_sub(self.index + 1))
+    }
+
+    pub fn move_upcoming(&mut self, from: usize, to: usize) -> bool {
+        let (a, b) = (self.index + 1 + from, self.index + 1 + to);
+        if !self.active || a >= self.queue.len() || b >= self.queue.len() || a == b {
+            return false;
+        }
+        let queued = self.queued();
+        if from < queued && to >= queued {
+            self.queued -= 1;
+        } else if from >= queued && to < queued {
+            self.queued += 1;
+        }
+        let q = Arc::make_mut(&mut self.queue);
+        let t = q.remove(a);
+        q.insert(b, t);
+        true
+    }
+
+    pub fn dequeue(&mut self, paths: &[PathBuf]) -> usize {
+        let mut removed = 0;
+        let mut i = self.index + 1;
+        while i < self.queue.len() {
+            if paths.contains(&self.queue[i].path) {
+                Arc::make_mut(&mut self.queue).remove(i);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn upcoming(&self) -> Vec<PathBuf> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.queue.iter().skip(self.index).map(|t| t.path.clone()).collect()
+    }
+
+    pub fn toggle(&mut self) {
+        if self.player.is_none() {
+            let at = self.resume_at;
+            self.start_current();
+            self.seek(at);
+            return;
+        }
+        if self.paused {
+            if let Some(p) = self.player.as_ref() {
+                p.resume();
+            }
+            self.paused = false;
+            self.paused_at = None;
+        } else {
+            if let Some(p) = self.player.as_ref() {
+                p.pause();
+            }
+            self.paused = true;
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.player = None;
+        self.active = false;
+        self.paused = false;
+        self.paused_at = None;
+    }
+
+    pub fn next(&mut self) {
+        if self.index + 1 < self.queue.len() {
+            self.index += 1;
+            self.queued = self.queued.saturating_sub(1);
+            self.resume_at = 0;
+            self.start_current();
+        } else {
+            self.stop();
+        }
+    }
+
+    pub fn prev(&mut self) {
+        if self.position_ms() > 3000 || self.index == 0 {
+            self.seek(0);
+        } else {
+            self.index -= 1;
+            self.queued = 0;
+            self.resume_at = 0;
+            self.start_current();
+        }
+    }
+
+    pub fn seek(&mut self, ms: u64) {
+        if let Some(p) = self.player.as_ref() {
+            let _ = p.seek_ms(ms);
+        } else {
+            self.resume_at = ms;
+        }
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        self.player.as_ref().map_or(self.resume_at, |p| p.position_ms())
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if let Some(p) = self.player.as_ref() {
+            p.set_volume(self.volume);
+        }
+    }
+
+    pub fn tick(&mut self) {
+        if !self.active {
+            return;
+        }
+        let finished = self.player.as_ref().is_none_or(|p| p.is_finished());
+        if finished {
+            self.next();
+        } else if self.paused && self.paused_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.resume_at = self.position_ms();
+            self.player = None;
+            self.paused = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -925,6 +1158,7 @@ mod tests {
     }
 
     /// Needs an audio output (it plays nothing audible): `cargo test -- --ignored paused_player`.
+    #[cfg(not(glass_mobile))]
     #[test]
     #[ignore]
     fn a_paused_player_lets_go_of_the_output_and_resumes_where_it_was() {

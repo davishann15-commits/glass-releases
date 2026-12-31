@@ -58,6 +58,78 @@ entitlements the Keychain needs (the Spotify sign-in is kept there), and packs i
 Install the .ipa with TrollStore, or on a jailbroken phone with AppSync Unified
 (`appinst`, Filza, Sileo). An ordinary iPhone refuses an ad hoc app.
 
+## TestFlight
+
+```sh
+GLASS_TEAM=<team id> ios/scripts/testflight.sh              # archive, sign, upload
+GLASS_TEAM=<team id> ios/scripts/testflight.sh --keep       # stop before uploading
+GLASS_TEAM=<team id> ios/scripts/testflight.sh --internal   # internal testers only
+```
+
+archives the Release app signed by your team, has Xcode sign it again for distribution
+and sends it to App Store Connect; the build shows under TestFlight once Apple has
+processed it (5 to 30 minutes). What has to be there first:
+
+1. **A paid Apple Developer Program team.** A free Personal Team can sign for your own
+   iPhone but can't upload. Xcode has to know about it: Xcode ▸ Settings ▸ Accounts,
+   where the team is listed without "(Personal Team)". Its ID is `GLASS_TEAM`
+   (developer.apple.com ▸ Account ▸ Membership details). Without Xcode's account, an App
+   Store Connect API key does: `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_PATH`.
+2. **A bundle ID that team can have.** `app.glass.ios` unless `GLASS_BUNDLE` says
+   another; the widgets are that with `.widgets` and the app group `group.` and that.
+   A bundle ID belongs to one team: one that a free team has signed with stays that
+   team's until its 7-day profile has run out. Xcode registers the two IDs itself the
+   first time the script runs (`-allowProvisioningUpdates`), and that run then fails
+   on the app group, which it doesn't make: at developer.apple.com ▸ Certificates, IDs
+   & Profiles ▸ Identifiers, register an App Group `group.<bundle id>`, then for each of
+   the two IDs, App Groups ▸ Configure, tick it, Save. Run the script again.
+3. **The app in App Store Connect**, to upload: Apps ▸ + ▸ New App, iOS, a name nobody
+   else on the App Store has, that bundle ID, any SKU. Apple's agreements have to be
+   accepted there first.
+
+**Versions.** Apple takes only numbers: `1.0.0-beta.25` goes up as 1.0.0, build 4 (the
+project's build number; `GLASS_BUILD` for another). When App Store Connect already has
+that build, Xcode raises the number itself. Settings in the app still says
+1.0.0-beta.25: that comes from the core.
+
+**Testers.** Internal testers are up to 100 people you've added to your team in App
+Store Connect (Users and Access, any of Admin, App Manager, Developer, Marketing): they
+get a build as soon as it's processed, and Apple doesn't review it. They have to be in
+a group under TestFlight ▸ Internal Testing; one made with automatic distribution on
+gets every upload without anyone adding it. External testers
+(up to 10,000, by email or a public link) get it after Beta App Review, which holds
+the first build of each version to the App Review Guidelines and needs a description,
+a contact and a Spotify account the reviewer can sign in with. Expect that review to
+object to Glass as it is: it plays Spotify with its own player instead of Spotify's
+SDK, keeps songs for offline, saves songs from other services, and adds songs to the
+Music app's library by itself (guidelines 5.2.2, 5.2.3, 2.5.1).
+
+**What the upload states about the app.** `Glass/Resources/PrivacyInfo.xcprivacy`: no
+tracking, nothing collected by the developer, and the two kinds of system call Apple
+wants a reason for (its own settings; the dates of its own files and of the songs in
+folders you picked). Apple's export question isn't answered in the project (no
+`ITSAppUsesNonExemptEncryption`): Glass carries encryption code of its own (TLS, the
+ciphers Spotify's protocol and device sharing use), so App Store Connect asks it for
+each build ("Missing Compliance" under TestFlight), and testers get the build once
+you've answered.
+
+**What the listing says.** Glass is put forward as a music player that supports
+Spotify, which is what it is, and not as a Spotify app or a remake of one; it has
+nothing to do with Spotify the company, and the listing says so. The name in App Store
+Connect is "Glass: Music Player" ("Glass Player" and "Glass Music Player" were other
+apps' already; the icon still says Glass). The description for testers:
+
+> Glass is a music player for iPhone and iPad with a look you can make your own: colors
+> taken from the album cover, live lyrics, a visualizer, widgets and a Live Activity.
+> It supports Spotify: sign in with a Spotify Premium account to play your library,
+> your playlists and anything you search for. Glass is not made by or affiliated with
+> Spotify.
+
+**On the phone.** A TestFlight build is signed by another team than a sideloaded one,
+so it doesn't install over it: delete that copy first (its sign-in and downloads go
+with it). CarPlay's own screen still needs Apple's entitlement (below); with a paid
+team it can now be asked for.
+
 ## iOS 17 to 25
 
 The deployment target is iOS 17.0 (`project.yml`, and `IPHONEOS_DEPLOYMENT_TARGET` in
@@ -79,6 +151,60 @@ What the newer systems add is used where it's there, and has a stand-in before:
 
 None of the stand-ins has been seen on a device older than iOS 26 by the UI tests,
 which run on the iOS 26 simulator.
+
+## CarPlay
+
+What the car shows depends on how Glass was signed, because iOS gives an app an icon and
+screens of its own in CarPlay only with an entitlement from Apple, and checks that in the
+install's provisioning profile. Nothing in the app can get round it.
+
+| Signed with | In the car |
+|---|---|
+| Any account, free ones included (an ordinary iPhone, iOS 17 and later) | No Glass icon. The car's own Now Playing screen shows the lyrics, line by line, as its picture (`CarCard`); from iOS 26 the Dashboard also has the line being sung as a Live Activity, and widgets: player, lyrics, up next, playlists (`GlassWidgets/`) |
+| `com.apple.developer.carplay-audio` (a paid account Apple has approved for CarPlay audio) | All of that, and Glass as an app (`CarApp`): Listen, Lyrics and Up Next tabs, and a Now Playing screen with like, shuffle, repeat, lyrics and playlists |
+| `com.apple.developer.carplay-maps` taken as written (TrollStore, a jailbroken iPhone, the simulator) | All of that, and a screen Glass draws itself (`CarScreen`) where a navigation app has its map |
+
+**On an ordinary iPhone.** Play something in Glass, connect the car and open Now Playing.
+Settings › In the car turns the lyrics picture and the Live Activity on and off. Widgets
+are chosen on the phone, in iOS Settings › General › CarPlay › your car › Widgets. They
+read what's playing from an app group (`group.` and the bundle ID), so whatever signs the
+app has to keep its extension and make that group: Sideloadly and iloader do; leave
+"remove app extensions" off. Without it the widgets say so, and the rest works.
+
+**As an audio app.** With Apple's entitlement in your profile, build with
+
+```bash
+xcodebuild ... GLASS_BUNDLE=<your bundle ID> CODE_SIGN_ENTITLEMENTS=Glass/CarPlay/Glass-CarPlay-Audio.entitlements
+```
+
+Apple's rules for apps it approves say no lyrics on the car's screen; `CarApp.lyrics`
+takes them out of it in one place.
+
+**With the drawn screen.** `scripts/package-ipa.sh` signs the .ipa with the navigation
+entitlement. The drawn screen takes no touches: what's pressed are CarPlay's own controls
+around it (previous, play or pause and next at the side; Library, like and Look in the
+bar), and a swipe across the screen skips, in cars that pass swipes on. Library is your
+playlists and albums as CarPlay's list. Look is the layout (cover and lyrics, lyrics only,
+cover only), the lyric size, album colors and the theme panel's presets.
+
+To look without a car, debug builds take `-carScreen` (the drawn screen's layouts at a
+car's proportions, on the phone) and `-carCard` (the lyrics picture), with `-demo` for
+sample data. The simulators can't show CarPlay itself: `simctl` can
+power their CarPlay display, but it stays black (iOS 26.0 and 27.2, Xcode 27.2). Xcode's
+Device Hub has a CarPlay Simulator window, which needs an iPhone connected by USB.
+
+CarPlay needs `UIApplicationSupportsMultipleScenes`, which also lets an iPad open more
+than one Glass window. They share one player and one library.
+
+## iPhone Duo
+
+The foldable's simulator comes with Xcode 27.2's iOS 27.2 runtime. What to look at, and
+how the layouts are chosen: ARCHITECTURE.md ▸ Layouts. The hinge and the orientation have
+to be moved by hand (Device Hub's controls); UI tests run on it folded or unfolded, as it
+was left. Most of them expect it upright. `NowLayoutUITests` works any way round
+(`TEST_RUNNER_GLASS_TURN=left|right` lays a folded one on its side), and skips what's only
+for a Duo elsewhere. `-coverOnly` and `-arrange` launch straight into those screens,
+`-nowLayouts x` without the arrangements kept from before.
 
 ## Tests
 

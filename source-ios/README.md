@@ -16,6 +16,13 @@ comparison, including what can't be done and why.
 - A Spotify account. Playing songs from Spotify needs **Premium** (Spotify streams
   only to Premium accounts); with a free account Glass browses, plays Local Files
   and saves songs (Share ▸ Download as M4A/MP3).
+- Spotify no longer lets every Premium account play in players like the one built
+  into Glass (it has been ending that, account by account, since late 2025, and
+  doesn't let an account back in). On such an account Glass says so once and
+  plays through another of your devices instead, such as the Spotify app on the
+  same computer or phone, as its remote: lyrics, the queue and the rest work as
+  before; the sound is the other device's, so Glass's equalizer doesn't shape it
+  and the visualizer has nothing to draw from.
 - To build: Rust (`rustup`, stable)
 
 ## Install
@@ -68,11 +75,11 @@ and you return to Glass when it's done.
   left; lyrics on the right, following the song, with the audio visualizer
   under them (`V`). `Q` shows the queue; `P` shows the playlist, album or
   Liked Songs that's playing, so you can pick any song from it.
-- **Album colors** (Settings → Display, on by default): Now Playing takes its
-  colors from the cover, a soft wash behind everything and the cover's
-  most vivid color, brightened, as the accent. Songs change with a crossfade, and the new
+- **Album colors** (Settings → Display, on by default): the whole app takes its
+  colors from the cover of what's playing, a soft wash behind everything and the
+  cover's most vivid color, brightened, as the accent. Songs change with a crossfade, and the new
   colors bloom out from the artwork. The theme panel's album tab (`⌘T` →
-  album) spreads them to every page, as on iPhone, and keeps your theme's
+  album) can keep them to Now Playing and the player bar, and keeps your theme's
   colors for any of the accent, lyrics, visualizer or background you untick.
 - **Command bar** (`⌘K`): search your library, run commands ("queue",
   "theme panel", "liked songs"…), or press Enter to search Spotify.
@@ -487,7 +494,9 @@ sp/              Spotify's internal services (what the desktop app itself uses):
                  profiles, GraphQL search/artist/browse, Connect player state
 engine.rs        librespot session + player + Spotify Connect device
 recover.rs       carrying on after the connection to Spotify drops or a song can't
-                 be fetched: how often by itself, and for how long it waits
+                 be fetched: how often by itself, and for how long it waits; and
+                 what to do when Spotify refuses a song's key (wait, or play on
+                 another device from then on)
 logs.rs          log files, for now: a file a day in the cache folder's logs/
                  (macOS: ~/Library/Caches/Glass/logs), three days kept
 dsp.rs           6-band EQ, mono and soft limiter; opens the audio output when
@@ -573,7 +582,13 @@ instrumental, a live version, a missing song) and searches for word-synced
 records. Against your own account: `live_routes` and `live_player_state` only
 read; `live_playback` and `live_contexts` play at volume 0 (they take over
 your Spotify playback while they run); `live_dj` plays the DJ on a test device
-at volume 0 (it skips if something is playing); `live_download` fetches one
+at volume 0 (it skips if something is playing); `live_refused_key` (a debug
+build: no `--release`, and `GLASS_REFUSE_KEYS=<a file's path>`) plays a song at
+volume 0 on a test device to see what a refused key does (it skips if something
+is playing, unless `GLASS_LIVE_TAKE_OVER` is set); `live_play_elsewhere`
+(`GLASS_LIVE_DEVICE=<a device's name>`, the Spotify app open on this computer)
+plays one Liked Song aloud there for a few seconds, the way an account that gets
+no keys plays; `live_download` fetches one
 song into a throwaway cache; `live_playlist_edits` creates and deletes a test
 playlist. `live_save` and `live_save_many` save songs from JioSaavn and YouTube
 Music, and `live_get_a_song_from_running_glass` needs Glass running with

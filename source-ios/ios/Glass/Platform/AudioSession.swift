@@ -12,6 +12,20 @@ final class SystemAudio {
     private var observers: [NSObjectProtocol] = []
     private var lastInfo: [String: Any] = [:]
     private var artworkFor = ""
+    /// The cover, as the system's Now Playing shows it.
+    private var cover: UIImage?
+    /// The picture to show instead of the cover (the lyrics, in a car: see `CarCard`).
+    var card: UIImage? {
+        didSet { if card !== oldValue { showArtwork() } }
+    }
+    /// The car's Now Playing screen has buttons for these.
+    var inCar = false {
+        didSet {
+            let c = MPRemoteCommandCenter.shared()
+            c.changeShuffleModeCommand.isEnabled = inCar
+            c.changeRepeatModeCommand.isEnabled = inCar
+        }
+    }
     private var commandsOn = false
 
     init(store: Store) {
@@ -70,33 +84,52 @@ final class SystemAudio {
     }
 
     private var release: Task<Void, Never>?
-    private var reconnect: UIBackgroundTaskIdentifier = .invalid
-    /// iOS ended the time it gave for this reconnect: not asked for again until the
-    /// next one. (What was playing can wait minutes for the network to come back; the
-    /// core carries on with it when Glass next runs, if that's soon enough.)
-    private var reconnectTimeUp = false
+    private var waiting: UIBackgroundTaskIdentifier = .invalid
+    /// iOS ended the time it gave for this wait: not asked for again until the next
+    /// one. (What was playing can wait minutes for the network to come back; the core
+    /// carries on with it when Glass next runs, if that's soon enough.)
+    private var waitingTimeUp = false
 
-    /// While playback here waits for a new engine (its connection died, e.g. after a
-    /// long time in the background), Glass asks iOS for time: with nothing playing,
-    /// iOS would suspend it before it reconnects and carries on.
-    func keepAwake(reconnecting: Bool) {
-        if reconnecting, reconnect == .invalid, !reconnectTimeUp {
-            reconnect = UIApplication.shared.beginBackgroundTask(withName: "Reconnect playback") { [weak self] in
+    /// While something is to play here and doesn't sound yet (its player is starting
+    /// over after its connection died, or the next song is still loading), Glass asks
+    /// iOS for time: with nothing sounding, iOS would suspend it before it plays.
+    func keepAwake(waiting wanted: Bool) {
+        if wanted, waiting == .invalid, !waitingTimeUp {
+            waiting = UIApplication.shared.beginBackgroundTask(withName: "Start playback") { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.reconnectTimeUp = true
-                    self?.endReconnect()
+                    self?.waitingTimeUp = true
+                    self?.endWaiting()
                 }
             }
-        } else if !reconnecting {
-            reconnectTimeUp = false
-            endReconnect()
+        } else if !wanted {
+            waitingTimeUp = false
+            endWaiting()
         }
     }
 
-    private func endReconnect() {
-        guard reconnect != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(reconnect)
-        reconnect = .invalid
+    private func endWaiting() {
+        guard waiting != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(waiting)
+        waiting = .invalid
+    }
+
+    /// Play was pressed on the lock screen, in Control Center or on headphones. iOS may
+    /// have woken Glass for just this, and gives it a few seconds: the audio session is
+    /// active again before the player opens its output (it can't in the background
+    /// otherwise), and there's time to reconnect first (see `keepAwake`).
+    private func aboutToPlay() {
+        release?.cancel()
+        release = nil
+        try? AVAudioSession.sharedInstance().setActive(true)
+        waitingTimeUp = false
+        guard waiting == .invalid else { return }
+        keepAwake(waiting: true)
+        // Until the core has said what it's waiting for, if anything.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.store.playback?.waitingToSound != true else { return }
+            self.keepAwake(waiting: false)
+        }
     }
 
     private func interrupted(_ n: Notification) {
@@ -116,6 +149,9 @@ final class SystemAudio {
     /// Headphones out (or AirPods gone): pause, don't carry on through the speaker.
     private func routeChanged(_ n: Notification) {
         guard let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt, let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        let before = (n.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?.outputs.map(\.portType.rawValue) ?? []
+        let now = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue)
+        NSLog("Glass: audio route changed (reason %lu): %@ -> %@", raw, before.joined(separator: "+"), now.joined(separator: "+"))
         switch reason {
         case .oldDeviceUnavailable:
             store.core.audioRouteChanged(gone: true)
@@ -152,7 +188,8 @@ final class SystemAudio {
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         if let album = item.album?.name { info[MPMediaItemPropertyAlbumTitle] = album }
-        if let art = lastInfo[MPMediaItemPropertyArtwork], artworkFor == item.uri { info[MPMediaItemPropertyArtwork] = art }
+        if artworkFor != item.uri { cover = nil }
+        if let art = artwork { info[MPMediaItemPropertyArtwork] = art }
         center.nowPlayingInfo = info
         center.playbackState = p.isPlaying ? .playing : .paused
         lastInfo = info
@@ -162,18 +199,39 @@ final class SystemAudio {
         commands.skipBackwardCommand.isEnabled = episode
         commands.nextTrackCommand.isEnabled = !episode
         commands.previousTrackCommand.isEnabled = !episode
+        commands.changeShuffleModeCommand.currentShuffleType = p.shuffle ? .items : .off
+        commands.changeRepeatModeCommand.currentRepeatType = p.repeat == .track ? .one : p.repeat == .context ? .all : .off
         if artworkFor != item.uri, let url = item.image {
             artworkFor = item.uri
             let uri = item.uri
             Task { @MainActor in
                 guard let img = await ImageCache.shared.load(url, px: 600), self.artworkFor == uri else { return }
-                let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                info[MPMediaItemPropertyArtwork] = art
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-                self.lastInfo = info
+                self.cover = img
+                if self.card == nil { self.showArtwork() }
             }
         }
+    }
+
+    private var artwork: MPMediaItemArtwork? {
+        guard let img = card ?? cover else { return nil }
+        if let made, made.0 === img { return made.1 }
+        let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        made = (img, art)
+        return art
+    }
+
+    /// The last picture as handed to the system: the same one isn't sent twice.
+    private var made: (UIImage, MPMediaItemArtwork)?
+
+    /// Puts the picture of the moment up, leaving the rest of Now Playing as it is (the
+    /// position included: the system has counted on from it since).
+    private func showArtwork() {
+        guard !lastInfo.isEmpty else { return }
+        var info = lastInfo
+        info[MPMediaItemPropertyArtwork] = artwork
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(store.position()) / 1000
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        lastInfo = info
     }
 
     /// Play and Pause mean exactly that (AirPods send Pause when they come out, and
@@ -183,12 +241,14 @@ final class SystemAudio {
         commandsOn = true
         let c = MPRemoteCommandCenter.shared()
         let core = store.core
-        c.playCommand.addTarget { _ in core.play(); return .success }
+        // (The system calls these on the main thread.)
+        let ready = { [weak self] in MainActor.assumeIsolated { self?.aboutToPlay() ?? () } }
+        c.playCommand.addTarget { _ in ready(); core.play(); return .success }
         c.pauseCommand.addTarget { _ in core.pause(); return .success }
-        c.togglePlayPauseCommand.addTarget { _ in core.togglePlay(); return .success }
+        c.togglePlayPauseCommand.addTarget { _ in ready(); core.togglePlay(); return .success }
         c.stopCommand.addTarget { _ in core.pause(); return .success }
-        c.nextTrackCommand.addTarget { _ in core.next(); return .success }
-        c.previousTrackCommand.addTarget { _ in core.previous(); return .success }
+        c.nextTrackCommand.addTarget { _ in ready(); core.next(); return .success }
+        c.previousTrackCommand.addTarget { _ in ready(); core.previous(); return .success }
         c.skipForwardCommand.preferredIntervals = [15]
         c.skipBackwardCommand.preferredIntervals = [15]
         c.skipForwardCommand.addTarget { _ in core.seekBy(deltaMs: 15000); return .success }
@@ -198,6 +258,15 @@ final class SystemAudio {
             core.seek(positionMs: UInt64(max(e.positionTime, 0) * 1000))
             return .success
         }
+        c.changeShuffleModeCommand.addTarget { e in
+            guard let e = e as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
+            core.setShuffle(on: e.shuffleType != .off)
+            return .success
+        }
+        // CarPlay steps through the modes one at a time, as the core does.
+        c.changeRepeatModeCommand.addTarget { _ in core.cycleRepeat(); return .success }
+        c.changeShuffleModeCommand.isEnabled = inCar
+        c.changeRepeatModeCommand.isEnabled = inCar
         c.likeCommand.isEnabled = false
         c.dislikeCommand.isEnabled = false
         c.bookmarkCommand.isEnabled = false

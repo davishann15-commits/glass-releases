@@ -3,23 +3,51 @@ import SwiftUI
 /// Your Library (desktop library.rs): the greeting and "library_", tabs
 /// music / podcasts / audiobooks with their chips, a filter, sort and view, and the
 /// numbered list. Phones open an item's page on tap (the page carries what the
-/// desktop's detail pane shows); wide layouts keep the desktop's list + detail.
+/// desktop's detail pane shows); wide layouts keep the desktop's list + detail, a page
+/// each on an unfolded iPhone Duo.
 struct LibraryScreen: View {
     @Environment(Store.self) private var store
     @Environment(\.horizontalSizeClass) private var hSize
     @State private var selected: LibItem?
+    /// The list's width with the detail beside it; nil where there's no room for both.
+    @State private var listWidth: CGFloat?
+
+    /// Room for both (an unfolded Duo held upright, or a narrow iPad window, has not).
+    private var split: Bool { hSize == .regular && listWidth != nil }
 
     var body: some View {
-        if hSize == .regular {
-            HStack(spacing: 0) {
-                list.frame(width: 380)
+        HStack(spacing: 0) {
+            list.frame(width: split ? listWidth : nil)
+            if split {
                 Rectangle().fill(Look.shared.divider).frame(width: 1)
                 LibraryDetail(item: selected ?? rows.first?.item)
+                    .environment(\.beside, true)
                     .frame(maxWidth: .infinity)
             }
-            .glassNav("music")
-        } else {
-            list.glassNav("music")
+        }
+        // Measured as the room there is, not what's in it (which is chosen by that room).
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat?.self) { g in
+            if let f = g.fold, f.upright { return f.rect.midX }
+            return g.size.width >= 640 ? 380 : nil
+        } action: { listWidth = $0 }
+        .onChange(of: split) { _, both in follow(both) }
+        .glassNav("music")
+    }
+
+    /// Folded, unfolded or resized while reading a playlist: you're still in it. What you
+    /// chose on the detail side becomes its page where there's only room for one, and goes
+    /// back beside the list where there's room for both.
+    private func follow(_ both: Bool) {
+        let path = store.paths[.library] ?? []
+        withTransaction(Transaction(animation: nil)) {
+            if both {
+                guard path.count == 1, let item = rows.first(where: { libRoute($0.item) == path[0] })?.item else { return }
+                selected = item
+                store.paths[.library] = []
+            } else if path.isEmpty, let selected, let page = libRoute(selected) {
+                store.paths[.library] = [page]
+            }
         }
     }
 
@@ -64,7 +92,7 @@ struct LibraryScreen: View {
         }
         .scrollIndicators(.hidden)
         .refreshable { store.core.refresh(key: "/me/") }
-        .onAppear { store.core.setPanels(queue: false, devices: false, nowPlaying: false) }
+        .onAppear { store.shows(queue: false, devices: false, nowPlaying: false) }
     }
 
     @ViewBuilder private var items: some View {
@@ -77,12 +105,12 @@ struct LibraryScreen: View {
             }
         } else {
             ForEach(Array(rows.enumerated()), id: \.element.item.uri) { i, r in
-                LibRow(item: r.item, number: i + 1, depth: r.depth, compact: view == .compact, expanded: store.expandedFolders.contains(folderId(r.item)), selected: selected?.uri == r.item.uri && hSize == .regular) {
+                LibRow(item: r.item, number: i + 1, depth: r.depth, compact: view == .compact, expanded: store.expandedFolders.contains(folderId(r.item)), selected: selected?.uri == r.item.uri && split) {
                     if r.item.kind == .folder {
                         let id = folderId(r.item)
                         if store.expandedFolders.contains(id) { store.expandedFolders.remove(id) } else { store.expandedFolders.insert(id) }
-                        if hSize == .regular { selected = r.item }
-                    } else if hSize == .regular {
+                        if split { selected = r.item }
+                    } else if split {
                         selected = r.item
                     } else {
                         open(r.item)

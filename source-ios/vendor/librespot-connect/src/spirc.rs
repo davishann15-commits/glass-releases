@@ -108,6 +108,12 @@ struct SpircTask {
     /// when no other future resolves, otherwise resets the delay
     update_state: bool,
 
+    /// Glass: when to register this device again on a new dealer connection that
+    /// wouldn't take it, and how often that has been tried.
+    glass_register: Option<(tokio::time::Instant, u32)>,
+    /// Glass: when this device last told Spotify that it's still the one playing.
+    glass_insisted: Option<tokio::time::Instant>,
+
     spirc_id: usize,
 }
 
@@ -154,6 +160,36 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(8);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Reading what's to be played (a playlist's songs).
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Glass: how long until registering on a new dealer connection is tried again, and
+/// how many tries there are before the loop ends (and the app starts a new device).
+const REGISTER_AGAIN: Duration = Duration::from_secs(4);
+const REGISTER_TRIES: u32 = 5;
+/// Glass: telling Spotify that this device still plays happens at most this often.
+const INSIST_EVERY: Duration = Duration::from_secs(10);
+
+/// Glass: what Spotify naming a device the active one means for this one.
+#[derive(Debug, PartialEq)]
+enum Standing {
+    /// Nothing: it's this device, or this one wasn't active anyway.
+    AsBefore,
+    /// Another device plays now (or nothing does, and nothing was playing here).
+    TakenOver,
+    /// No device is active, while this one plays. Nobody took over: Spotify lost track
+    /// of this device, which it does when the dealer connection drops and comes back.
+    /// Upstream took that for a hand-over too and stopped the music.
+    LostTrack,
+}
+
+fn standing(active_device: &str, own: &str, is_active: bool, plays: bool) -> Standing {
+    if !is_active || active_device == own {
+        Standing::AsBefore
+    } else if active_device.is_empty() && plays {
+        Standing::LostTrack
+    } else {
+        Standing::TakenOver
+    }
+}
 
 /// Glass: `request`'s answer, or an error once `limit` has passed.
 async fn within<T>(limit: Duration, request: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
@@ -277,6 +313,8 @@ impl Spirc {
             transfer_state: None,
             update_volume: false,
             update_state: false,
+            glass_register: None,
+            glass_insisted: None,
 
             spirc_id,
         };
@@ -503,6 +541,14 @@ impl SpircTask {
                         break;
                     }
                 },
+                // Glass: registering on the new dealer connection, once more.
+                _ = async { tokio::time::sleep_until(self.glass_register.expect("checked").0).await }, if self.glass_register.is_some() => {
+                    let tries = self.glass_register.take().map_or(0, |(_, n)| n);
+                    if let Err(why) = self.glass_register_device(tries).await {
+                        error!("failed registering this device again: {why}");
+                        break;
+                    }
+                },
                 // main dealer update of any remote device updates
                 cluster_update = self.connect_state_update.next() => unwrap! {
                     cluster_update,
@@ -693,6 +739,13 @@ impl SpircTask {
 
     async fn handle_command(&mut self, cmd: SpircCommand) -> Result<(), Error> {
         trace!("Received SpircCommand::{cmd:?}");
+        // Glass: what starts and stops the music, for the log.
+        if matches!(
+            cmd,
+            SpircCommand::Play | SpircCommand::Pause | SpircCommand::PlayPause | SpircCommand::Disconnect { .. }
+        ) {
+            info!("told by the app: {cmd:?}");
+        }
         match cmd {
             SpircCommand::Shutdown => {
                 trace!("Received SpircCommand::Shutdown");
@@ -894,7 +947,13 @@ impl SpircTask {
     async fn handle_connection_id_update(&mut self, connection_id: String) -> Result<(), Error> {
         trace!("Received connection ID update: {connection_id:?}");
         self.session.set_connection_id(&connection_id);
+        self.glass_register = None;
+        self.glass_register_device(0).await
+    }
 
+    /// Glass: the rest of `handle_connection_id_update`, on its own so that it can be
+    /// tried again: `tries` is how often it has been.
+    async fn glass_register_device(&mut self, tries: u32) -> Result<(), Error> {
         // Glass: within a time limit; failing ends the loop, and the app starts anew.
         let cluster = match within(
             SETUP_TIMEOUT,
@@ -903,6 +962,16 @@ impl SpircTask {
         .await
         {
             Ok(res) => Cluster::parse_from_bytes(&res).ok(),
+            // Glass: a device that was registered before (the dealer connection dropped
+            // and came back, on a network that's still shaky) is tried again in a
+            // moment. Ending the loop would cut off the song that's playing, which
+            // needs none of this.
+            Err(why) if self.connect_established && tries < REGISTER_TRIES => {
+                warn!("couldn't register this device again yet: {why}");
+                self.glass_register =
+                    Some((tokio::time::Instant::now() + REGISTER_AGAIN, tries + 1));
+                return Ok(());
+            }
             Err(why) => {
                 error!("{why:?}");
                 None
@@ -911,11 +980,24 @@ impl SpircTask {
         .ok_or(SpircError::FailedDealerSetup)?;
 
         debug!(
-            "successfully put connect state for {} with connection-id {connection_id}",
-            self.session.device_id()
+            "successfully put connect state for {} with connection-id {}",
+            self.session.device_id(),
+            self.session.connection_id()
         );
 
         self.connect_established = true;
+
+        // Glass: registered again in the middle of playing. Spotify's own idea of what
+        // plays, which the code below would load, is this device's from before the
+        // connection dropped: loading it interrupted the song and set it back.
+        if self.connect_state.is_active() && self.glass_plays() {
+            match standing(&cluster.active_device_id, self.session.device_id(), true, true) {
+                Standing::LostTrack => self.glass_insist(),
+                // (If another device took over meanwhile, its next update says so.)
+                Standing::AsBefore | Standing::TakenOver => {}
+            }
+            return Ok(());
+        }
 
         let same_session = cluster.player_state.session_id == self.session.session_id()
             || cluster.player_state.session_id.is_empty();
@@ -1004,9 +1086,16 @@ impl SpircTask {
         );
 
         if let Some(cluster) = cluster_update.cluster.take() {
-            let became_inactive = self.connect_state.is_active()
-                && cluster.active_device_id != self.session.device_id();
-            if became_inactive {
+            // Glass: an empty active device isn't another device (see `Standing`).
+            let standing = standing(
+                &cluster.active_device_id,
+                self.session.device_id(),
+                self.connect_state.is_active(),
+                self.glass_plays(),
+            );
+            if standing == Standing::LostTrack {
+                self.glass_insist();
+            } else if standing == Standing::TakenOver {
                 info!("device became inactive");
                 // Glass: the sound stops first, and the player whether or not Spotify
                 // could be told (it played on next to the device that took over for as
@@ -1028,6 +1117,25 @@ impl SpircTask {
         Ok(())
     }
 
+    /// Glass: a song plays here, or is about to.
+    fn glass_plays(&self) -> bool {
+        matches!(
+            self.play_status,
+            SpircPlayStatus::Playing { .. } | SpircPlayStatus::LoadingPlay { .. }
+        )
+    }
+
+    /// Glass: tells Spotify that this device is the active one and what it plays.
+    fn glass_insist(&mut self) {
+        let now = tokio::time::Instant::now();
+        if self.glass_insisted.is_some_and(|at| now < at + INSIST_EVERY) {
+            return;
+        }
+        info!("Spotify lost track of this device while it plays; telling it again");
+        self.glass_insisted = Some(now);
+        self.update_state = true;
+    }
+
     async fn handle_connect_state_request(
         &mut self,
         (request, sender): RequestReply,
@@ -1038,6 +1146,16 @@ impl SpircTask {
             "handling: '{}' from {}",
             request.command, request.sent_by_device_id
         );
+
+        // Glass: what starts and stops the music, for the log.
+        if matches!(request.command, Command::Pause(_) | Command::Resume(_) | Command::Transfer(_)) {
+            info!(
+                "told by Spotify: {} (by {})",
+                request.command,
+                // (The start of its ID: enough to tell senders apart.)
+                request.sent_by_device_id.get(..13).unwrap_or(&request.sent_by_device_id)
+            );
+        }
 
         let response = match self.handle_request(request).await {
             Ok(_) => Reply::Success,
@@ -1509,7 +1627,7 @@ impl SpircTask {
     }
 
     fn load_context_from_tracks(&mut self, tracks: impl Into<ContextPage>) -> Result<(), Error> {
-        const WEB_API_URI: &str = "spotify:web-api";
+        const WEB_API_URI: &str = crate::context_resolver::SONG_LIST_URI;
         let ctx = Context {
             // by providing values for uri/url the player in the official client's isn't frozen
             uri: Some(WEB_API_URI.into()),
@@ -1935,5 +2053,23 @@ impl SpircTask {
 impl Drop for SpircTask {
     fn drop(&mut self) {
         debug!("drop Spirc[{}]", self.spirc_id);
+    }
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    /// Glass: the music stops when another device takes over, not when Spotify has
+    /// merely lost track of this one.
+    #[test]
+    fn only_another_device_takes_over() {
+        assert_eq!(standing("me", "me", true, true), Standing::AsBefore);
+        assert_eq!(standing("tv", "me", false, false), Standing::AsBefore);
+        assert_eq!(standing("tv", "me", true, true), Standing::TakenOver);
+        assert_eq!(standing("tv", "me", true, false), Standing::TakenOver);
+        assert_eq!(standing("", "me", true, true), Standing::LostTrack);
+        // Paused for a long time: Spotify lets the device go, and that's fine.
+        assert_eq!(standing("", "me", true, false), Standing::TakenOver);
     }
 }

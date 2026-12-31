@@ -4,6 +4,7 @@
 //! default; when the device that was playing disappears altogether, playback
 //! pauses instead of carrying on through the speakers.
 
+#[cfg(not(glass_mobile))]
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,10 +36,22 @@ pub enum Change {
 }
 
 fn default_name() -> Option<String> {
+    #[cfg(glass_mobile)]
+    {
+        // AVAudioSession reports route changes to the app (Swift), which calls `changed`.
+        None
+    }
+    #[cfg(not(glass_mobile))]
     rodio::cpal::default_host().default_output_device().and_then(|d| d.name().ok())
 }
 
 fn still_there(name: &str) -> bool {
+    #[cfg(glass_mobile)]
+    {
+        let _ = name;
+        true
+    }
+    #[cfg(not(glass_mobile))]
     rodio::cpal::default_host().output_devices().map(|mut ds| ds.any(|d| d.name().is_ok_and(|n| n == name))).unwrap_or(true)
 }
 

@@ -1,5 +1,5 @@
-//! Now Playing in the album's colors (Settings ▸ Display ▸ "Match Now Playing to the
-//! album's colors"; where they apply and which parts take them: the theme panel's album
+//! Now Playing in the album's colors (Settings ▸ Display ▸ "Match colors to the
+//! album cover"; where they apply and which parts take them: the theme panel's album
 //! tab).
 //!
 //! The cover is sampled (a 64 px thumbnail, median cut in OKLab), and two things come

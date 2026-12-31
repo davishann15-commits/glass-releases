@@ -414,22 +414,63 @@ struct EpisodeRowBody: View {
     }
 }
 
-/// Equalizer bars for the row that's playing.
+/// Equalizer bars for the row that's playing. The system moves them, not SwiftUI: redrawing
+/// on a timer costs power, and in a lazy list that hasn't settled on its height it could
+/// set the list laying itself out without end (the app froze, on iOS 26).
 struct PlayingBars: View {
     @GlassAccent private var accent
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
-        TimelineView(.periodic(from: .now, by: reduce ? 60 : 0.18)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .bottom, spacing: 2) {
-                ForEach(0..<3) { i in
-                    RoundedRectangle(cornerRadius: 1).fill(accent)
-                        .frame(width: 3, height: reduce ? 8 : 4 + 9 * abs(sin(t * 3.1 + Double(i) * 1.7)))
-                }
-            }
-            .frame(height: 14, alignment: .bottom)
+        Bars(color: UIColor(accent), still: reduce)
+            .frame(width: 13, height: 14)
+            .accessibilityHidden(true)
+    }
+
+    private struct Bars: UIViewRepresentable {
+        let color: UIColor
+        let still: Bool
+        func makeUIView(context: Context) -> BarsView { BarsView() }
+        func updateUIView(_ v: BarsView, context: Context) { v.show(color, still: still) }
+    }
+}
+
+private final class BarsView: UIView {
+    private let bars = (0..<3).map { _ in CALayer() }
+    private var still: Bool?
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        for (i, b) in bars.enumerated() {
+            b.anchorPoint = CGPoint(x: 0, y: 1)
+            b.cornerRadius = 1
+            b.position = CGPoint(x: CGFloat(i) * 5, y: 14)
+            b.bounds = CGRect(x: 0, y: 0, width: 3, height: 8)
+            layer.addSublayer(b)
         }
-        .accessibilityHidden(true)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ color: UIColor, still: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for b in bars { b.backgroundColor = color.cgColor }
+        CATransaction.commit()
+        guard still != self.still else { return }
+        self.still = still
+        for (i, b) in bars.enumerated() {
+            b.removeAllAnimations()
+            if still { continue }
+            let up = CAKeyframeAnimation(keyPath: "bounds.size.height")
+            up.values = (0...16).map { 4 + 9 * abs(sin(Double($0) / 16 * .pi + Double(i) * 1.7)) }
+            up.duration = 1
+            up.repeatCount = .infinity
+            // The same clock for all of them, and still there after the app was in the background.
+            up.beginTime = 0.001
+            up.isRemovedOnCompletion = false
+            b.add(up, forKey: "up")
+        }
     }
 }
 

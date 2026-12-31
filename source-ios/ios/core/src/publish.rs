@@ -9,6 +9,7 @@ use crate::types::*;
 use crate::views::{artist_links, link_of};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
@@ -245,13 +246,14 @@ impl MobileApp {
             volume: self.pb.volume,
             muted: self.muted_volume.is_some(),
             device: self.pb.device.as_ref().map(|d| self.device_model(d)),
-            here: local_file || self.is_local(),
+            // The demo's made-up signal (`-viz`) counts as playing here: the visualizer draws it.
+            here: local_file || self.on_this_iphone() || (self.demo && std::env::args().any(|a| a == "-viz")),
             local_file,
             dj_caption: self.dj_caption(),
             premium: self.is_premium(),
             engine_status: self.engine_status.clone(),
             engine_ready: self.engine.is_some(),
-            reconnecting: self.engine.is_none() && self.pending_play.is_some(),
+            waiting_to_sound: self.waiting_to_sound(),
         }
     }
 
@@ -283,17 +285,43 @@ impl MobileApp {
             // `upcoming` starts with the song playing.
             let rows: Vec<(u32, Row)> = next.iter().skip(1).enumerate().filter_map(|(i, p)| by_path.get(p.as_path()).map(|t| (i as u32, crate::views::local_row(t)))).collect();
             let (positions, next) = rows.into_iter().unzip();
-            return QueueModel { current: current.as_ref().map(crate::views::local_row), next, next_from: "Next from: Local Files".into(), loading: false, error: None, local: true, queued, positions, prefetch: Vec::new() };
+            return QueueModel {
+                current: current.as_ref().map(crate::views::local_row),
+                next,
+                next_from: "Next from: Local Files".into(),
+                loading: false,
+                error: None,
+                local: true,
+                queued,
+                positions,
+                prefetch: Vec::new(),
+            };
         }
-        let Some(q) = self.queue.clone() else {
-            return QueueModel { current: None, next: vec![], next_from: String::new(), loading: self.api.is_some(), error: None, local: false, queued: 0, positions: Vec::new(), prefetch: Vec::new() };
+        let playing_here = self.is_local() || self.demo;
+        let Some(q) = self.queue.clone().or_else(|| playing_here.then(|| Arc::new(Value::Null))) else {
+            return QueueModel {
+                current: None,
+                next: vec![],
+                next_from: String::new(),
+                loading: self.api.is_some(),
+                error: None,
+                local: false,
+                queued: 0,
+                positions: Vec::new(),
+                prefetch: Vec::new(),
+            };
         };
-        let current = q.get("currently_playing").filter(|c| !c.is_null()).map(|c| self.row(c, ""));
+        let here_item = self.pb.item.as_deref().cloned();
+        let current = q
+            .get("currently_playing")
+            .filter(|c| !c.is_null())
+            .map(|c| self.row(c, ""))
+            .or_else(|| playing_here.then(|| here_item.as_ref().map(|i| self.row(i, ""))).flatten());
         let name = self.context_name(&self.pb.context_uri.clone());
         // Playing here: this iPhone's own list (its order, and which songs you queued),
         // with the songs' details from Spotify's answers; songs not described yet are
         // left out until they are. Elsewhere: Spotify's queue as it is.
-        let (next, queued, positions) = match self.upcoming.clone().filter(|_| self.is_local() || self.demo) {
+        let (next, queued, positions) = match self.upcoming.clone().filter(|_| playing_here) {
             Some(up) => {
                 let mut next = Vec::new();
                 let mut positions = Vec::new();
@@ -327,6 +355,10 @@ impl MobileApp {
 
     fn devices_model(&self) -> DevicesModel {
         let mut devices: Vec<DeviceModel> = self.devices.as_ref().map(|v| model::arr(v, "devices").iter().map(|d| self.device_model(d)).collect()).unwrap_or_default();
+        // (Spotify lists this iPhone for a while after it stopped being a device.)
+        if self.elsewhere {
+            devices.retain(|d| Some(d.id.as_str()) != self.own_device.as_deref());
+        }
         // This iPhone is listed even before Spotify knows it.
         if let Some(id) = self.engine_device()
             && !devices.iter().any(|d| d.id == id)
@@ -415,7 +447,16 @@ impl MobileApp {
                 let by = if owner_id == me { my_name.clone().unwrap_or(owner.clone()) } else { owner.clone() };
                 let total = p["tracks"]["total"].as_u64().or_else(|| p["items"]["total"].as_u64()).unwrap_or(0);
                 let desc = model::plain(s(p, "description"));
-                let mut e = item(s(p, "uri"), LibKind::Playlist, s(p, "name"), format!("Playlist • {by}"), model::image(p, 300), &owner_id, s(p, "added_at"), if desc.is_empty() { format!("by {by} · {}", model::songs(total)) } else { desc });
+                let mut e = item(
+                    s(p, "uri"),
+                    LibKind::Playlist,
+                    s(p, "name"),
+                    format!("Playlist • {by}"),
+                    model::image(p, 300),
+                    &owner_id,
+                    s(p, "added_at"),
+                    if desc.is_empty() { format!("by {by} · {}", model::songs(total)) } else { desc },
+                );
                 e.editable = owner_id == me;
                 e.collaborative = model::b(p, "collaborative");
                 items.push(e);

@@ -8,9 +8,11 @@ Nothing here used your Spotify or ChatGPT accounts for writes; see "Your data" b
 
 | Suite | Result | Notes |
 |---|---|---|
-| UI tests (`GlassUITests`, XCUITest, demo data) | 12 tests, all pass | Below. Screenshots in `docs/screenshots/` |
+| UI tests (`GlassUITests`, XCUITest, demo data) | 14 tests, all pass | Below. Screenshots in `docs/screenshots/` |
 | UI tests (`AppleMusicUITests`, demo data) | 2 tests, all pass | Picking songs, the sheet, a demo run's progress and result; Settings opens the setup |
 | UI tests (`QueueUITests`, demo data) | 1 test, passes | Now Playing's queue: sections, dragging Kyoto's handle onto Bloom queues it, swiping a "Next from" song queues it |
+| UI tests (`CarUITests`, demo data) | 3 tests, all pass | The lyrics picture follows the song and is gone without lyrics; Settings' car choices |
+| UI tests (`NowLayoutUITests`, demo data) | 3 tests, all pass | The cover and lit button switch to the cover and controls only and back (iPhone and Duo). On an iPhone Duo (iOS 27.2 simulator): a tap picks a piece without moving it, pieces move and resize, the cover stays square, nothing leaves the screen, remove, undo, add, reset; an arrangement is there after a relaunch, and only for the screen it was made on. Run folded, folded on its side, open, and half folded as a book and on a table |
 | UI tests (`PolishUITests`, demo data) | 4 tests, pass | Now Playing ▸ playlist opens on the playing song (the 14th of 15) and a song swiped right is queued; Local Files lists another device, its songs list (ones already here marked), two are picked and fetched, and a Mac with an older Glass is listed as needing an update; the bottom bar under the rose preset; a Spotify Free account (`-demoFree`) browses, the player bar says playing needs Premium and a tapped song says so |
 | Sharing for real (`scripts/live-share.sh`: `SharingLiveUITests` + desktop `live_demo_computer`) | passes, twice in a row | The simulator and the desktop demo (`-demoShare`, `GLASS_DEMO_SHARE`) over this Mac's network: the iPhone finds the computer, lists its songs, gets two (they play from Local Files) and sends one; then a computer finds the iPhone, lists its songs, gets one and sends one. Skipped in the normal suite |
 | UI tests (`LocalFoldersUITests`, demo data, real files) | 1 test, passes | "add a folder" → the Files picker → On My iPhone › Spotify Local → Open: listed as "Spotify Local", its songs (a subfolder's too) list; still there after a relaunch; Settings › Remove, relaunch: gone. Needs `scripts/sim-files-fixture.sh` first |
@@ -28,9 +30,10 @@ UI tests:
 | `testActivity` | Settings › Activity: stored files measured, caches, the request log |
 | `testCommandBar` | The command sheet finds a command by its words ("hearts" → liked songs) and runs it |
 | `testFeaturedAndDiscography` | Featured artists on a playlist; the discography chips filter releases |
-| `testThemeManager` | The theme manager: a preset changes the colors, a lyrics choice (align left) is saved, album colors switch to everywhere; then back to the defaults |
+| `testThemeManager` | The theme manager: a preset changes the colors, a lyrics choice (align left) is saved, album colors apply everywhere from the start, keep to Now Playing by choice, and go back; then back to the defaults |
 | `testPlayerGestures` | Player bar: swipe left skips, swipe right goes back, swipe up opens Now Playing; pulling Now Playing down closes it |
 | `testRowSwipeToQueue` | A song swiped left is queued ("Added to queue") and doesn't start playing; the list still scrolls |
+| `testListsKeepScrolling` | A playlist, the library, Home, Settings and Local Files dragged slowly up and down with a song playing: the app still answers (a freeze on iOS 26, fixed in beta.25) |
 | `testSwipeBack` | Swipe back from the left edge and from the middle of a page (header and rows; playlist, album, Liked Songs), slow to 3000 pt/s; fails if any doesn't go back |
 | `testTour` | The main screens, one launch each (screenshots) |
 | `testLyricsTranslation` | Translation turned on in Settings (into Spanish): translated lines show under each lyric line, then in place of it. The translator is a stand-in (`-mockTranslate`) because the simulator has no on-device translation; everything else is the real path |
@@ -116,6 +119,44 @@ Install with your own signing team (see BUILD.md), then:
 18. iPad: rail layout, the library list + page side by side, the assistant as a side
     column, drag files in from Files, drag playlist rows to reorder, drag playlists onto
     folders, a hardware keyboard's shortcuts (⌘K, ⌘J, space, ⌘→…).
+19. CarPlay (the .ipa installed with TrollStore or on a jailbroken iPhone; BUILD.md ▸
+    CarPlay): Glass has an icon in the car; opening it shows the cover and the lyrics in
+    the theme's and the album's colors, moving with the song, also with the iPhone
+    locked. The buttons at the side go back, play or pause (the icon follows) and skip;
+    the heart in the bar likes (it fills, and the phone's does); a swipe across the
+    screen skips (some cars don't pass swipes on).
+    Library lists playlists and albums with covers, and choosing one plays it and
+    returns to the lyrics. Look changes the layout and the lyric size at once, and
+    album colors and a preset change the phone too. Nothing of the screen is hidden
+    under CarPlay's buttons or bar. Unplug and plug in again: it comes back the same.
+    A simulator won't do for this: powered on, its CarPlay display stays black. Device
+    Hub's CarPlay Simulator, with the iPhone on USB, should (not tried).
+20. The car on an ordinary iPhone (the .ipa through Sideloadly or iloader, extensions
+    kept): play a song with lyrics in Glass and connect. The car's Now Playing screen
+    shows the lyrics as its picture and changes with each line, also with the phone
+    locked; skipping changes the colors. With iOS 26 and later, add Glass's widgets in
+    Settings › General › CarPlay: the player's buttons work, a playlist starts when
+    tapped, and the Dashboard shows the Live Activity. Settings › In the car turns the
+    picture and the Live Activity off and on.
+21. iPhone Duo: fold and unfold it in the library with a playlist open, and in Now
+    Playing with lyrics and with the queue: the playlist, the pane and the song stay.
+    Half fold it like a book and on a table: nothing is under the crease. Tap the cover,
+    then the lit button at the side: the lyrics go and come back. Folded on its side, with
+    the camera at the bottom: no button is under it. ⋯ ▸ Arrange this screen: move and
+    resize a few things, fold it while arranging, close Glass and open it again.
+
+22. An account Spotify gives no keys (every song used to say "This song isn't
+    available" and skip): press play on a song. With the Spotify app open on the same
+    iPhone, a notice says why and the song plays from Spotify with Glass as its remote
+    (pause, skip, seek and the queue work from Glass; lyrics follow). With Spotify
+    closed, the notice offers *Open Spotify*: open it, come back, and the song starts.
+    Without Spotify on the iPhone, *Open Spotify* says so and the song goes on waiting:
+    pick a device in Devices and it starts there; quit Spotify on that device, press
+    play (the notice again), open it again and the song carries on from where it was.
+    After Spotify has sat paused in the background for a while, press play in Glass:
+    the notice comes back rather than nothing happening. On an account that plays in
+    Glass, nothing about this ever shows. (Simulator: `-playsElsewhere [device]` shows
+    the notice; `PolishUITests.testAccountThatPlaysElsewhereIsTold`.)
 
 ## Your data
 

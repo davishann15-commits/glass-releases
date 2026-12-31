@@ -64,10 +64,21 @@ pub type PlayerResult = Result<(), Error>;
 /// every song it touched as unplayable until the app was restarted, and skipped through
 /// the queue. Now it's tried again, and then reported as `PlayerEvent::Failed`, which
 /// says nothing about the song.
+///
+/// `Refused`: Spotify answered the request for the song's key with a refusal, and the
+/// file can't be read without it. That isn't about the song either: Spotify gives some
+/// accounts no keys at all any more (it is ending this way of playing, account by
+/// account), and holds back keys for a while from an account that asked for many at
+/// once. Upstream went on to the next song, which was refused too: it ran through the
+/// whole queue, a song a second, calling each one unavailable, and every one of those
+/// requests kept the hold going. Now an account that has been given keys asks again
+/// after a wait (`KEY_REFUSED_WAITS`), and then it's reported as
+/// `PlayerEvent::Refused`: nothing is skipped, and the app says what's the matter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
     Unavailable,
     Failed,
+    Refused,
 }
 
 impl LoadError {
@@ -87,6 +98,24 @@ impl LoadError {
 const LOAD_RETRY_FOR: Duration = Duration::from_secs(6);
 /// Glass: how often an audio key that got no answer is asked for (1.5 s each).
 const KEY_TRIES: usize = 3;
+/// Glass: how long to wait before asking again for a key Spotify refused, on an account
+/// it has given keys to (see `LoadError::Refused`).
+const KEY_REFUSED_WAITS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(7)];
+
+/// Glass: Spotify has given this account a key since `forget_keys`.
+static KEY_GRANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Glass: whether Spotify has given a key since the app started (or since
+/// `forget_keys`). A refusal on an account that gets keys is a passing one; on an
+/// account that has never been given one, it's most likely how Spotify treats it.
+pub fn key_granted() -> bool {
+    KEY_GRANTED.load(Ordering::Relaxed)
+}
+
+/// Glass: for another account signing in.
+pub fn forget_keys() {
+    KEY_GRANTED.store(false, Ordering::Relaxed);
+}
 
 pub struct Player {
     commands: Option<mpsc::UnboundedSender<PlayerCommand>>,
@@ -238,6 +267,14 @@ pub enum PlayerEvent {
     // playing (it's paused there). Connect leaves it alone: the app reconnects and
     // carries on from there.
     Failed {
+        play_request_id: u64,
+        track_id: SpotifyUri,
+        position_ms: u32,
+    },
+    // Glass: Spotify refused the track's key (see `LoadError::Refused`), so it didn't
+    // load. Connect leaves it alone, like `Failed`: nothing is skipped or marked
+    // unavailable, and the app decides what happens next.
+    Refused {
         play_request_id: u64,
         track_id: SpotifyUri,
         position_ms: u32,
@@ -1144,13 +1181,25 @@ impl PlayerTrackLoader {
             // over the session's own connection, which may be slow, or dead without the
             // session knowing yet) is asked for again; if it still doesn't come the song
             // can't be read for now, which isn't the song's fault (`LoadError::Failed`).
+            // Glass: in a debug build, keys count as refused while the file named by
+            // GLASS_REFUSE_KEYS exists: for trying out what a refusal does (see
+            // `LoadError::Refused`) on an account that is given its keys.
+            let pretend_refused = cfg!(debug_assertions)
+                && std::env::var_os("GLASS_REFUSE_KEYS")
+                    .is_some_and(|f| std::path::Path::new(&f).exists());
             let mut key = None;
             let mut no_answer = false;
             for attempt in 1..=KEY_TRIES {
-                match self.session.audio_key().request(track_id, file_id).await {
+                let answer = if pretend_refused {
+                    Err(crate::core::audio_key::AudioKeyError::AesKey.into())
+                } else {
+                    self.session.audio_key().request(track_id, file_id).await
+                };
+                match answer {
                     Ok(k) => {
                         key = Some(k);
                         no_answer = false;
+                        KEY_GRANTED.store(true, Ordering::Relaxed);
                         break;
                     }
                     Err(e) if e.kind == crate::core::error::ErrorKind::Aborted => {
@@ -1175,6 +1224,19 @@ impl PlayerTrackLoader {
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
 
             let is_ogg_vorbis = AudioFiles::is_ogg_vorbis(format);
+            // Glass: an Ogg file that doesn't start as one is encrypted, and without
+            // its key that's the end of it (see `LoadError::Refused`). Upstream handed
+            // it to the decoder, which fetched the file and searched all of it for
+            // anything that looked like audio: seconds per song, and thousands of
+            // warnings.
+            if refused && is_ogg_vorbis {
+                let mut start = [0u8; 4];
+                let plain = decrypted_file.read_exact(&mut start).is_ok() && &start == b"OggS";
+                if !plain {
+                    error!("Spotify refused the key for <{}>", audio_item.name);
+                    return Err(LoadError::Refused);
+                }
+            }
             let (offset, mut normalisation_data) = if is_ogg_vorbis {
                 // Spotify stores normalisation data in a custom Ogg packet instead of Vorbis comments.
                 let normalisation_data =
@@ -1236,6 +1298,12 @@ impl PlayerTrackLoader {
                     error!("Unable to read audio file without its key: {e}");
                     return Err(LoadError::Failed);
                 }
+                // Glass: the same for a key Spotify refused (a downloaded song keeps
+                // its file), which says nothing about the song.
+                Err(e) if refused => {
+                    error!("Unable to read audio file, and Spotify refused its key: {e}");
+                    return Err(LoadError::Refused);
+                }
                 Err(e) if is_cached => {
                     warn!("Unable to read cached audio file: {e}. Trying to download it.");
 
@@ -1257,13 +1325,9 @@ impl PlayerTrackLoader {
                 }
                 Err(e) => {
                     error!("Unable to read audio file: {e}");
-                    // Glass: a file Spotify gave no key for stays unreadable; with its
-                    // key, what failed was reading the start of the stream.
-                    return Err(if refused {
-                        LoadError::Unavailable
-                    } else {
-                        LoadError::Failed
-                    });
+                    // Glass: with its key, what failed was reading the start of the
+                    // stream.
+                    return Err(LoadError::Failed);
                 }
             };
 
@@ -1487,6 +1551,14 @@ impl Future for PlayerInternal {
                         Poll::Ready(Err(LoadError::Failed)) => {
                             error!("Unable to load track <{track_id:?}> for now");
                             self.send_event(PlayerEvent::Failed {
+                                track_id,
+                                play_request_id,
+                                position_ms,
+                            })
+                        }
+                        Poll::Ready(Err(LoadError::Refused)) => {
+                            error!("Unable to load track <{track_id:?}>: no key from Spotify");
+                            self.send_event(PlayerEvent::Refused {
                                 track_id,
                                 play_request_id,
                                 position_ms,
@@ -2585,6 +2657,7 @@ impl PlayerInternal {
             // shouldn't be heard), unless nobody waits for it any more.
             let data = handle.block_on(async {
                 let started = Instant::now();
+                let mut refusals = 0;
                 loop {
                     match loader.load_track(spotify_uri.clone(), position_ms).await {
                         Err(LoadError::Failed)
@@ -2594,6 +2667,24 @@ impl PlayerInternal {
                         {
                             warn!("Couldn't load <{spotify_uri}> just now; trying again");
                             tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        // Glass: an account that gets keys was refused one: Spotify
+                        // is holding them back for a moment, and asking at once only
+                        // keeps that going (see `LoadError::Refused`).
+                        Err(LoadError::Refused)
+                            if key_granted()
+                                && refusals < KEY_REFUSED_WAITS.len()
+                                && !loader.session.is_invalid()
+                                && !result_tx.is_closed() =>
+                        {
+                            let wait = KEY_REFUSED_WAITS[refusals];
+                            refusals += 1;
+                            warn!("No key for <{spotify_uri}> just now; asking again in {wait:?}");
+                            tokio::time::sleep(wait).await;
+                            // (Nobody waits for it any more: another song was picked.)
+                            if result_tx.is_closed() {
+                                break Err(LoadError::Failed);
+                            }
                         }
                         result => break result,
                     }

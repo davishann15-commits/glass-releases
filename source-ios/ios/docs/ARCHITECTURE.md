@@ -24,9 +24,11 @@ ios/
 The desktop crate stays one package. `ios/core/src/lib.rs` includes the desktop's
 service modules **by path** (`#[path = "../../../src/sp/mod.rs"] mod sp;` …), so both
 apps build from one copy of: `api`, `auth`, `sp/` (Spotify's internal services),
-`engine` (librespot session, player, Spotify Connect), `dsp` (EQ, mono, limiter),
-`audio_out`, `viz`, `dj`, `downloads`, `local`, `playlists`, `share`, `save_song/`,
-`lyrics/`, `ai/`, `config`, `model`, `theme_config`, `user_config`.
+`dsp`, `audio_out`, `viz`, `dj`, `downloads`, `local`, `playlists`, `share`,
+`save_song/`, `lyrics/`, `ai/`, `config`, `model`, `theme_config`, `user_config`.
+`engine.rs` is desktop-only; on iOS the same `Engine` / `EngineEvent` / `PlayMode`
+interface is implemented by `ios/core/src/rustify_engine.rs` on the Rustify playback
+stack (see "Playback on iPhone" below).
 
 `ios/core/build.rs` sets `cfg(glass_mobile)`. The shared files differ on iOS in a
 handful of places, each behind that cfg (the desktop declares it in `[lints.rust]`
@@ -37,10 +39,13 @@ check-cfg, so it builds without warnings):
 | `auth.rs` | Refresh token in the Keychain (via `platform::secrets()`), not `session.json`; `Auth::from_token` for the iOS sign-in |
 | `config.rs` | Default music folder = the app's Documents |
 | `save_song/mod.rs` | `default_dir()` = Documents ("On My iPhone › Glass") |
-| `local.rs` | The egui cover loader is desktop-only; `read_cover` is `pub(crate)` for the app |
+| `local.rs` | The egui cover loader is desktop-only; `LocalPlayer` uses rustify-audio's `StreamDecoder` + `Player` (cpal/AVAudioSession) instead of rodio |
 | `theme_config.rs` | `Color32` from `ecolor` (egui's color crate) instead of `eframe` |
-| `audio_out.rs` | `changed(gone)` split out of the poller so iOS route changes feed it |
-| `engine.rs` | No reusable login (`credentials.json`) on disk: librespot's cache gets no credentials path; the engine signs in with a fresh access token each start |
+| `audio_out.rs` | `changed(gone)` split out of the poller so iOS route changes feed it; the poller is a no-op (AVAudioSession reports routes to Swift) |
+| `engine.rs` | Not compiled on iOS: replaced by `rustify_engine.rs` (Rustify core/player/audio) and `rustify_connect/` (Rustify's same-account Spotify Connect receiver) |
+| `dsp.rs` | Only `DspState`/`DspParams` are shared; `DspSink` is the desktop librespot sink. iOS applies the same six-band gains through rustify-audio's EQ |
+| `dj.rs` | `Voice` decodes clips with rustify-audio and plays them through its cpal output; `on_track_start` is desktop-only |
+| `viz.rs` | `install()` is a no-op (the librespot sample tap is gone on iOS) |
 | `sp/mod.rs` | A rejected GraphQL hash is recovered from Spotify's web player (`web_player_queries`) instead of Spotify.app |
 | `share.rs` | Discovery through DNS-SD (`core/src/bonjour.rs`) instead of mdns-sd; the device's name comes from the app (the Connect device name) |
 | `ai/oauth.rs` | The loopback answers the sign-in sheet with `302 glass-ios://assistant-signed-in` (so it closes) instead of a "return to Glass" page |
@@ -52,13 +57,44 @@ Two pure-logic pieces moved out of desktop UI files so both apps share them:
 
 `window_fx` (window effects) is replaced by a three-function shim in `core/src/window_fx.rs`.
 
-Vendored crates: the iOS core uses the same `[patch.crates-io]` copies (librespot
-core/playback/connect with Glass's changes). One change was needed for iOS, in
-`vendor/librespot-core` (documented in its GLASS.md): `sysinfo` doesn't build for iOS,
-so the OS/kernel version strings come from `sysctlbyname`, and on iOS librespot
-presents itself exactly as on macOS (`config::OS == "macos"`) — the identity Glass's
-internal-service code is written and tested against — instead of switching to
-Spotify's iOS client ID, hash-cash client tokens and mobile version strings.
+Vendored crates: the iOS core uses `vendor/librespot-core` (with Glass's iOS changes,
+documented in its GLASS.md) for the shared data services: sign-in, `sp/`, lyrics,
+downloads, and the DJ's voice clips. It no longer links librespot-playback,
+librespot-connect or rodio. Playback on iOS is built from the vendored Rustify crates
+in `vendor/rustify/`: `rustify-core` (PlayPlay key derivation and streaming),
+`rustify-audio` (Symphonia decoding and the cpal output callback) and
+`rustify-player` (queue, loading, transport loop). `vendor/rustify/vendor/symphonia-codec-vorbis`
+is the patched Vorbis decoder Rustify carries.
+
+### Playback on iPhone (Rustify stack)
+
+`ios/core/src/rustify_engine.rs` keeps Glass's `Engine` API but does what librespot's
+player used to do with the exact components Rustify uses:
+
+- **Fetching** — `rustify-core`'s `SpClient::stream_audio_under_with` /
+  `stream_release`: audio files + Client-Token, PlayPlay license for the chosen
+  quality with lower-quality fallback, encrypted CDN download decrypted as it arrives
+  into a cache entry, playable after the first 64 KB (`GrowingAudio`).
+- **Queue & control** — `rustify-player`'s background `Player` thread: `PlayerCommand`
+  in, immutable `PlayerState` snapshots out; `QueueModel` for queue/context/autoplay,
+  shuffle and repeat; `start_pending` tries cache then download; `run_active` runs the
+  25 ms transport loop and prefetches the next song early.
+- **Sound** — `rustify-audio`: `StreamDecoder` decodes Ogg, FLAC, MP3, AAC and WAV
+  with Symphonia; the decoder thread resamples and keeps pitch/tempo; the cpal output
+  callback blends songs and applies the six-band EQ, volume and limiter. On iOS cpal
+  uses CoreAudio's AVAudioSession/RemoteIO backend.
+- **Connect presence** — `ios/core/src/rustify_connect/` is Rustify's same-account
+  receiver: registers this iPhone with Spotify Connect, publishes `PlayerState`, and
+  applies remote pause/resume/seek/skip/shuffle/repeat/transfer/queue commands to the
+  Rustify player.
+
+Glass's settings feed the stack: streaming quality → `AudioQuality`, EQ/mono →
+rustify-audio's six-band EQ and channel averaging, normalization/loudness →
+Rustify's `VolumeLevel`, autoplay → Rustify's autoplay. The phone's hardware volume stays the volume, so the output runs at full
+scale as before. The audio cache is the decrypted rustify cache in
+`<Caches>/audio/rustify`; the older encrypted librespot cache is still what the
+Downloads page writes, and isn't consumed by the Rustify player yet. The old
+librespot Connect narration hook for the DJ's spoken lines isn't emitted on iOS.
 
 ### The iOS orchestrator (replacing the desktop `App`)
 
@@ -78,7 +114,8 @@ comments name the desktop function):
 - **Subscriptions**: a SwiftUI page calls `subscribe(route)` on appear and `unsubscribe` on
   disappear; the actor rebuilds subscribed pages after each batch and emits only changed ones.
 - **Events** (`bridge.rs` `CoreEvent`): Account, Playback, Queue, Devices, Library, Page,
-  Saved (heart/follow flags), Toast, Navigate, Left, ShowNowPlaying, Lyrics, Theme,
+  Saved (heart/follow flags), Toast, Navigate, Left, ShowNowPlaying, PlaysElsewhere
+  (Spotify gives the account no keys: the notice, and *Open Spotify*), Lyrics, Theme,
   AlbumColors, Settings, Local, TagsSaved, Saves, Share, AppleMusic, Assistant, OpenSignIn,
   OpenAssistantSignIn, SignedOut. Pull-style data (the Activity page, file export/import)
   is an async call answered by the actor through a oneshot channel.
@@ -152,8 +189,58 @@ from the desktop's separate dylib).
 | mDNS | mdns-sd raw multicast sockets | Bonjour through `dns_sd` (DNSServiceRegister/Browse/Resolve/GetAddrInfo on a dispatch queue; no multicast entitlement needed); `NSBonjourServices` + local-network permission |
 | Translation | Swift helper process | Translation framework in-app (`AppleTranslator`) |
 | Notifications | notify-rust | `UNUserNotificationCenter` (`TrackNotifier`) |
+| The car | — | a CarPlay scene (`CarPlaySceneDelegate`) beside SwiftUI's window scene, sharing the one `Store` (`Store.shared`); `CarScreen` drawn in the navigation window, CarPlay's own buttons and lists around it. The core counts as in front while either shows (`Store.inFront`) and looks lyrics up while either shows them (`Store.showsLyrics`) |
+| The car, without Apple's entitlement | — | `CarDisplays` follows the core's events (not views, which stand still while the phone is locked) and keeps three things current: the Now Playing picture (`CarCard`, Core Graphics and software Core Image, since iOS stops background apps that use the GPU), the Live Activity and the widgets' snapshot in the app group. Widget buttons come back as `CarCommand`s, run in the app's process |
 | Keyboard | egui key handling | SwiftUI `keyboardShortcut`s (`KeyCommands`) for a hardware keyboard |
 | Assistant sign-in | system browser + loopback on 127.0.0.1:1455 | `ASWebAuthenticationSession` + the same loopback in the core, sheet closed by a `glass-ios://` redirect |
+
+## Layouts
+
+One shell (`RootView`) and one Now Playing (`NowPlayingView`) change shape with the window;
+nothing asks what device it is. They use the size class, the window's own size, and on an
+iPhone Duo two more things from the system (`Platform/Fold.swift`, iOS 27.1 and later):
+
+- **the crease** (`GeometryProxy.fold`): where it runs through a view, and whether the
+  phone is half folded now. Nothing that's read or touched lies across it.
+- **the strip** (`\.strip`): the Duo keeps the clock and signal in a column at one side
+  of the screen. `StripBar` uses the rest of that column for Glass's tabs, and in Now
+  Playing for lyrics, queue, playlist, devices and visuals, in place of the bottom bar,
+  the rail and the row of chips. The buttons stay clear of the camera's hole, which is at
+  the strip's bottom when the folded phone lies on its side (`GeometryProxy.camera`; the
+  system gives it only to a view that reaches the screen's edge).
+
+| Window | Shell | Now Playing (`Spread`) |
+|---|---|---|
+| iPhone upright | bottom bar | `stack`: controls above the pane |
+| Duo folded | strip | `brief`: one line of song and transport, then the pane; on its side, `side` with a small cover |
+| Duo unfolded, held like a book | strip; the library's list and the open playlist on a page each, the assistant on the right page | `side`: cover and controls on the left page, the pane on the right |
+| Duo unfolded upright | rail | `deck`: the pane above, the controls below it |
+| Duo half folded on a table | rail | `deck` with a stage: the lyrics on the half that stands, the controls on the half that lies flat |
+| iPad, iPhone on its side | rail; list and detail from 640 pt | `side` |
+
+The parts keep their identity from one shape to the next (`SpreadLayout` places the same
+two views), so folding or resizing keeps the pane, the scroll position in it and the song.
+The library's open playlist moves between the detail side and a page of its own.
+
+**The cover and controls only** (`Store.coverOnly`): tapping the cover, or the lit button
+of the pane that shows, puts the pane away; the cover again, or any pane's button, brings
+it back. On an iPhone that's the large artwork; wide screens and a Duo have an arrangement
+for it. A Duo remembers it for each way of holding it, elsewhere it lasts while Now
+Playing is open.
+
+**Arranging it yourself** (iPhone Duo; Now Playing ▸ ⋯ ▸ Arrange this screen, or Settings ›
+iPhone Duo). A `NowLayout` is a list of pieces (cover, title, seek bar, buttons, volume,
+lyrics/queue/playlist panel, its buttons, up next, visualizer, close, menu), each with a
+place in fractions of the screen. `Board` shows one. `BoardEditor` changes one: drag a
+piece to move it, its handles to resize it (a cover stays square), × to take it away; edges
+catch on the margins, the middle, the crease and each other. The tools are on the strip, or
+beside the clock where there's none: add, switch between the screen with the pane and the
+one without, undo, reset, done. Close and the menu can be moved but not removed.
+
+`NowLayouts` keeps them (UserDefaults, `nowLayouts`), one for each `Posture` (folded; folded
+on its side or as a tent; open; open and upright; half folded as a book; half folded on a
+table) and each of the two screens. Without one of your own, a half-folded screen uses the
+one for the same screen flat if nothing in it would lie across the crease, else Glass's.
 
 ## Feasibility findings (evidence so far)
 

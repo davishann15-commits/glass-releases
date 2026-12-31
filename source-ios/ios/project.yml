@@ -9,10 +9,13 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.0-beta.24"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.0.0-beta.25"
+    CURRENT_PROJECT_VERSION: "5"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     DEAD_CODE_STRIPPING: YES
+    # The app's bundle ID: the widgets' is this with `.widgets`, and the app group they
+    # share is `group.` and this. Change it here (or on the command line) for your team.
+    GLASS_BUNDLE: app.glass.ios
 targets:
   Glass:
     type: application
@@ -22,7 +25,10 @@ targets:
       - path: Glass
         excludes:
           - "**/.DS_Store"
+          - "**/*.entitlements"
+      - path: Shared
     dependencies:
+      - target: GlassWidgets
       # The Rust core, put in the build products folder by the "Build Rust core" phase
       # for the platform and configuration being built.
       - framework: libglass_core.a
@@ -36,6 +42,7 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: MediaPlayer.framework
       - sdk: AuthenticationServices.framework
+      - sdk: CarPlay.framework
       - sdk: libresolv.tbd
       - sdk: libc++.tbd
       # Add to Apple Music: the music library is edited with the system's SQLite.
@@ -58,8 +65,15 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIColorName: LaunchBackground
+        # The car's screen is a scene of its own (Glass/CarPlay). CarPlay asks for it
+        # only when the app carries the navigation entitlement: see CarPlayScene.swift.
         UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: CarPlay
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
         UIUserInterfaceStyle: Dark
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UISupportedInterfaceOrientations:
@@ -67,6 +81,12 @@ targets:
         UISupportedInterfaceOrientations~ipad:
           [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIBackgroundModes: [audio]
+        # Songs are streamed for hours at a time: without this iOS may let the Wi-Fi go
+        # after half an hour.
+        UIRequiresPersistentWiFi: true
+        # The lyrics as a Live Activity, updated with every line.
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSLocalNetworkUsageDescription: Glass uses your local network to find Glass on your other devices and share songs with them, and to add songs to Apple Music.
@@ -74,10 +94,11 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.glass.ios.signin
             CFBundleURLSchemes: [glass-ios]
-        ITSAppUsesNonExemptEncryption: false
+        # (No ITSAppUsesNonExemptEncryption: Glass carries encryption code of its own,
+        # so Apple's export question is answered in App Store Connect, per build.)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.glass.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(GLASS_BUNDLE)
         PRODUCT_NAME: Glass
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -87,8 +108,41 @@ targets:
         SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
         OTHER_LDFLAGS: ["-ObjC"]
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/build/headers
+        # The app group that the widgets read from. The simulator also takes the CarPlay
+        # entitlement as written; a device build signed with a team doesn't get that one
+        # (Apple grants it per app, and signing would fail).
+        CODE_SIGN_ENTITLEMENTS: Glass/Glass.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Glass/CarPlay/Glass-CarPlay.entitlements
         HEADER_SEARCH_PATHS: $(SRCROOT)/build/headers
         LIBRARY_SEARCH_PATHS: $(BUILT_PRODUCTS_DIR)
+  # Widgets (Home Screen, and the car's from iOS 26) and the lyrics' Live Activity.
+  GlassWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: GlassWidgets
+        excludes:
+          - "**/*.entitlements"
+      - path: Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    info:
+      path: GlassWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Glass
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GLASS_BUNDLE).widgets
+        PRODUCT_NAME: GlassWidgets
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: GlassWidgets/GlassWidgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
   GlassUITests:
     type: bundle.ui-testing
     platform: iOS

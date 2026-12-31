@@ -1,5 +1,5 @@
-//! The album's colors from its cover (Settings ▸ Display ▸ "Match Now Playing to the
-//! album's colors"), independent of any UI: the cover is sampled (a 64 px thumbnail,
+//! The album's colors from its cover (Settings ▸ Display ▸ "Match colors to the
+//! album cover"), independent of any UI: the cover is sampled (a 64 px thumbnail,
 //! median cut in OKLab) into an accent — the most vivid color with some presence,
 //! brightened so it reads on the dark glass — and a wash of the cover's main colors,
 //! darkened. The desktop paints it with egui (src/ui/album_colors.rs); the iOS app

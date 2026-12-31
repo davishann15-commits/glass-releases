@@ -9,6 +9,14 @@
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(glass_mobile)");
+    // Rustify Connect wire types (protobuf), generated from wire.proto.
+    println!("cargo:rerun-if-changed=src/rustify_connect/wire.proto");
+    protobuf_codegen::Codegen::new()
+        .pure()
+        .include("src/rustify_connect")
+        .input("src/rustify_connect/wire.proto")
+        .cargo_out_dir("connect")
+        .run_from_script();
     println!("cargo::rustc-cfg=glass_mobile");
     println!("cargo:rerun-if-changed=build.rs");
 

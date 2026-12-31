@@ -9,6 +9,9 @@ struct VisualizerView: View {
     @Environment(Store.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var bands: [Float] = []
+    /// Room around the bars for their glow, which would otherwise end at the view's edge
+    /// as a faint box.
+    private static let bleed: CGFloat = 20
 
     var body: some View {
         let look = Look.shared
@@ -22,8 +25,11 @@ struct VisualizerView: View {
             } else {
                 TimelineView(.animation(minimumInterval: reduce ? 1.0 / 15 : 1.0 / 60, paused: !playing)) { ctx in
                     Canvas { gc, size in
-                        draw(gc, size: size, bands: sample(ctx.date), style: v)
+                        var gc = gc
+                        gc.translateBy(x: Self.bleed, y: Self.bleed)
+                        draw(gc, size: CGSize(width: size.width - Self.bleed * 2, height: size.height - Self.bleed * 2), bands: sample(ctx.date), style: v)
                     }
+                    .padding(-Self.bleed)
                 }
             }
         }

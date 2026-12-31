@@ -5,6 +5,7 @@ import AVFoundation
 struct GlassApp: App {
     @State private var store: Store
     @State private var audio: SystemAudio
+    @State private var car: CarDisplays
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -15,11 +16,14 @@ struct GlassApp: App {
         _store = State(initialValue: store)
         let audio = SystemAudio(store: store)
         _audio = State(initialValue: audio)
+        let car = CarDisplays(store: store, audio: audio)
+        _car = State(initialValue: car)
         SystemVolume.shared.start(store: store)
+        if !demo { NetworkWatch.shared.start(store: store) }
         store.onPlayback = { [weak store] p in
             TrackNotifier.shared.update(p, enabled: store?.settings?.trackNotifications ?? false)
             audio.update(playingHere: p.here && p.isPlaying)
-            audio.keepAwake(reconnecting: p.reconnecting)
+            audio.keepAwake(waiting: p.waitingToSound)
             audio.publish(p)
             SystemVolume.shared.follow(p)
         }
@@ -64,11 +68,16 @@ struct GlassApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            root
+                .followsStrip()
                 .environment(store)
                 .preferredColorScheme(.dark)
                 .onChange(of: phase) { _, p in
-                    store.core.setForeground(foreground: p == .active)
+                    store.inFront(phone: p == .active)
+                    if p != .inactive { car.phase(active: p == .active) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: CarOptions.changed)) { _ in
+                    car.settingsChanged()
                 }
                 .onAppear {
                     store.core.setAccessibility(reduceMotion: UIAccessibility.isReduceMotionEnabled)
@@ -82,14 +91,56 @@ struct GlassApp: App {
     }
 }
 
+extension GlassApp {
+    /// The app, or (debug builds) what the car shows, on the phone's own screen:
+    /// `-carScreen` the drawn screen, `-carCard` the Now Playing picture.
+    @ViewBuilder fileprivate var root: some View {
+        #if DEBUG
+        if CarPreview.requested {
+            CarPreview()
+        } else if ProcessInfo.processInfo.arguments.contains("-carCard") {
+            // The picture on the car's Now Playing screen, as it changes (with `-car`).
+            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                if let card = audio.card {
+                    Image(uiImage: card).resizable().scaledToFit()
+                        .accessibilityLabel("car card")
+                        .accessibilityValue("\(ObjectIdentifier(card).hashValue)")
+                } else {
+                    Color.black
+                }
+            }
+        } else {
+            RootView()
+        }
+        #else
+        RootView()
+        #endif
+    }
+}
+
 /// Launch fixtures for checking layouts (like the desktop's GLASS_ROUTE, GLASS_RIGHT
 /// and GLASS_NP_VIEW): `-route playlist|artist|album|home|search|liked|local|settings|nowplaying`,
-/// `-pane lyrics|queue|playlist|devices`.
+/// `-pane lyrics|queue|playlist|devices`, `-coverOnly`, `-playsElsewhere [device]` and,
+/// on an iPhone Duo, `-arrange`.
 enum Fixture {
     @MainActor static func apply(to store: Store) {
         let a = ProcessInfo.processInfo.arguments
         func value(_ flag: String) -> String? { a.firstIndex(of: flag).flatMap { a.indices.contains($0 + 1) ? a[$0 + 1] : nil } }
         if let pane = value("-pane"), let p = NowPlayingPane(rawValue: pane) { store.nowPlayingView = p }
+        if a.contains("-coverOnly") || a.contains("-arrange") {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                if a.contains("-coverOnly") { store.coverOnly = true }
+                store.arranging = a.contains("-arrange") && store.posture != nil
+            }
+        }
+        // `-playsElsewhere [device]`: the notice for an account Spotify gives no keys.
+        if a.contains("-playsElsewhere") {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                store.elsewhere = PlaysElsewhere(device: value("-playsElsewhere").flatMap { $0.hasPrefix("-") ? nil : $0 })
+            }
+        }
         // `-autoSignIn`: start Spotify's sign-in at launch (to check the sheet without tapping).
         if a.contains("-autoSignIn"), !store.demo {
             Task { @MainActor in

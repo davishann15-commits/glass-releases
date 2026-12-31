@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The assistant (desktop ui/assistant.rs): billing up top, the conversation with
 /// playlist previews and approval requests, then the model, usage and composer at the
-/// bottom. A sheet on iPhone, the right-hand column on iPad (`.inspector`), as the
+/// bottom. A sheet on iPhone, the right-hand column on iPad and an unfolded Duo, as the
 /// desktop's right panel. Everything it shows is the core's `AssistantModel`.
 struct AssistantPanel: View {
     @Environment(Store.self) private var store
@@ -449,9 +449,10 @@ struct AssistantSignInSession: View {
 struct AssistantButton: View {
     @Environment(Store.self) private var store
     @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.strip) private var strip
     var body: some View {
         // iPad has it on the rail.
-        if store.assistant?.enabled == true, hSize != .regular {
+        if store.assistant?.enabled == true, hSize != .regular || strip != nil {
             IconButton(icon: "sparkle", size: 16, on: store.assistantOpen, label: "Assistant") { store.assistantOpen.toggle() }
                 .accessibilityIdentifier("assistant-button")
         }

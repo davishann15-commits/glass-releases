@@ -38,6 +38,7 @@ pub fn forget_outro() {
 /// Decides, as Connect starts a song, what X says first. Returns the lines
 /// to say now (the last song's outro, this one's intro) and the ones to get
 /// ready (this song's outro, the next song's intro).
+#[cfg(not(glass_mobile))]
 pub fn on_track_start(t: &librespot_connect::glass::TrackStart) -> (Vec<Line>, Vec<Line>) {
     let intro = Line::from_metadata(t.metadata, "intro");
     let outro = Line::from_metadata(t.metadata, "outro");
@@ -235,6 +236,7 @@ pub async fn clips(session: &Session, http: &reqwest::Client, cache: &Clips, lin
 }
 
 /// X speaking: the clips, one after another, on the system output.
+#[cfg(not(glass_mobile))]
 pub struct Voice {
     sink: rodio::Sink,
     /// The output stays open on a thread of its own until the voice is dropped
@@ -242,6 +244,7 @@ pub struct Voice {
     _output: std::sync::mpsc::Sender<()>,
 }
 
+#[cfg(not(glass_mobile))]
 impl Voice {
     /// `volume` as Glass's volume slider has it (0–1). Opening the output takes a
     /// moment: call it off the UI thread.
@@ -292,6 +295,82 @@ impl Voice {
     }
 }
 
+/// X speaking on iOS: the clips decoded by rustify-audio's Symphonia decoder and
+/// played through its cpal output (the same stack as Spotify songs and local files).
+#[cfg(glass_mobile)]
+pub struct Voice {
+    player: rustify_audio::Player,
+    paused: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(glass_mobile)]
+impl Voice {
+    fn clip_ext(data: &[u8]) -> &'static str {
+        if data.starts_with(b"ID3") || data.first() == Some(&0xff) {
+            "mp3"
+        } else if data.starts_with(b"fLaC") {
+            "flac"
+        } else if data.starts_with(b"RIFF") {
+            "wav"
+        } else if data.starts_with(b"OggS") {
+            "ogg"
+        } else if data.len() > 8 && &data[4..8] == b"ftyp" {
+            "m4a"
+        } else {
+            "mp3"
+        }
+    }
+
+    pub fn play(clips: &[std::sync::Arc<Vec<u8>>], volume: f32) -> Option<Self> {
+        let mut samples: Vec<f32> = Vec::new();
+        let mut rate = 0u32;
+        let mut channels = 0u16;
+        for c in clips {
+            let Ok(audio) = rustify_audio::decode_file_bytes(c.as_ref().clone(), Self::clip_ext(c)) else { continue };
+            if audio.sample_rate == 0 || audio.samples.is_empty() {
+                continue;
+            }
+            if rate == 0 {
+                (rate, channels) = (audio.sample_rate, audio.channels.max(1));
+            }
+            if audio.sample_rate == rate && audio.channels.max(1) == channels {
+                samples.extend_from_slice(&audio.samples);
+            }
+        }
+        if samples.is_empty() {
+            return None;
+        }
+        let player = rustify_audio::Player::play_owned(
+            samples,
+            rate,
+            channels,
+            None,
+            std::sync::Arc::new(rustify_audio::EqShared::new()),
+            volume,
+            "Glass DJ",
+        )
+        .ok()?;
+        Some(Self { player, paused: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    pub fn done(&self) -> bool {
+        self.player.is_finished()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn toggle(&self) {
+        let playing = self.player.toggle_pause();
+        self.paused.store(!playing, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.player.set_volume(v.clamp(0.0, 1.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +399,7 @@ mod tests {
         assert_eq!(ssml_text("<speak>Next, &apos;sweet&apos; songs.</speak>"), "Next, 'sweet' songs.");
     }
 
+    #[cfg(not(glass_mobile))]
     #[test]
     fn a_closing_line_is_said_only_after_the_song_ends() {
         let says = |n: &str| -> HashMap<String, String> {

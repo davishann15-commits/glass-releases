@@ -25,8 +25,17 @@ mod dj;
 mod downloads;
 #[path = "../../../src/dsp.rs"]
 mod dsp;
+// Playback: desktop uses the shared librespot engine; iOS uses the Rustify stack
+// (rustify-core / rustify-player / rustify-audio) behind the same Engine API.
+#[cfg(not(glass_mobile))]
 #[path = "../../../src/engine.rs"]
 mod engine;
+#[cfg(glass_mobile)]
+mod rustify_engine;
+#[cfg(glass_mobile)]
+use rustify_engine as engine;
+#[cfg(glass_mobile)]
+mod rustify_connect;
 #[path = "../../../src/local.rs"]
 mod local;
 #[path = "../../../src/local_index.rs"]

@@ -80,6 +80,16 @@ pub enum EngineEvent {
         uri: String,
         position_ms: u32,
     },
+    /// Spotify refused the key the song is decrypted with, so it didn't load. That isn't
+    /// about the song, and nothing was skipped. `granted`: Spotify has given this
+    /// account a key since the app started, so this is most likely a passing refusal
+    /// (the player has already waited and asked again); otherwise it's most likely how
+    /// Spotify treats the account (see `recover::Keys`).
+    Refused {
+        uri: String,
+        position_ms: u32,
+        granted: bool,
+    },
     /// The audio output couldn't be opened, or stopped taking audio, and playback
     /// paused because of it: why, in the output's words.
     Output(String),
@@ -266,6 +276,9 @@ impl Engine {
                     PlayerEvent::EndOfTrack { .. } => Some(EngineEvent::EndOfTrack),
                     PlayerEvent::Unavailable { .. } => Some(EngineEvent::Unavailable),
                     PlayerEvent::Failed { track_id, position_ms, .. } => Some(EngineEvent::Failed { uri: track_id.to_uri().unwrap_or_default(), position_ms }),
+                    PlayerEvent::Refused { track_id, position_ms, .. } => {
+                        Some(EngineEvent::Refused { uri: track_id.to_uri().unwrap_or_default(), position_ms, granted: librespot_playback::player::key_granted() })
+                    }
                     PlayerEvent::VolumeChanged { volume } => Some(EngineEvent::Volume(volume)),
                     PlayerEvent::ShuffleChanged { shuffle } => Some(EngineEvent::Shuffle(shuffle)),
                     PlayerEvent::RepeatChanged { context, track } => Some(EngineEvent::Repeat { context, track }),
@@ -605,6 +618,97 @@ mod tests {
         println!("ok  download removed");
     }
 
+    /// What Spotify refusing a song's key does, tried on an account that gets its keys:
+    /// in a debug build, keys count as refused while the file named by
+    /// `GLASS_REFUSE_KEYS` exists (see the player's `LoadError::Refused`). The refusal
+    /// is reported as one, at once while no key has been given and after asking again
+    /// once one has; nothing is called unavailable and the queue isn't run through.
+    /// Plays one Liked Song at volume 0 for a few seconds on a test device. Skips when
+    /// something is playing on the account (unless `GLASS_LIVE_TAKE_OVER` is set: what
+    /// was playing stops). Run, with Glass itself closed:
+    /// `GLASS_REFUSE_KEYS=/tmp/refuse cargo test live_refused_key -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_refused_key() {
+        let Some(flag) = std::env::var_os("GLASS_REFUSE_KEYS").map(std::path::PathBuf::from) else {
+            println!("GLASS_REFUSE_KEYS isn't set (a file's path); skipping");
+            return;
+        };
+        assert!(cfg!(debug_assertions), "keys are only refused on request in a debug build: run without --release");
+        let cache = Cache::new(Some(config_dir()), None, None, None).unwrap();
+        let creds = cache.credentials().expect("sign in to Glass first");
+        let sp = crate::sp::Sp::connect_cached(creds.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if sp.handle(&http::Method::GET, "/me/player", None, None).await.unwrap()["is_playing"] == true && std::env::var_os("GLASS_LIVE_TAKE_OVER").is_none() {
+            println!("something is playing on the account; skipping (GLASS_LIVE_TAKE_OVER takes over from it)");
+            return;
+        }
+        let liked = sp.handle(&http::Method::GET, "/me/tracks?limit=50", None, Some(200)).await.unwrap();
+        let uris: Vec<String> =
+            liked["items"].as_array().unwrap().iter().map(|i| &i["track"]).filter(|t| t["is_local"] == false).filter_map(|t| t["uri"].as_str()).take(3).map(str::to_string).collect();
+        assert_eq!(uris.len(), 3, "three Liked Songs to try with");
+
+        std::fs::write(&flag, b"").unwrap();
+        librespot_playback::player::forget_keys();
+        let settings = Settings { volume: 0.0, device_name: "Glass (test)".into(), ..Default::default() };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let dsp = Arc::new(DspParams::new(crate::dsp::DspState { eq_enabled: false, gains: [0.0; 6], mono: false }));
+        let engine = Engine::start_with(&settings, creds, dsp, move |e| {
+            let _ = tx.send(e);
+        })
+        .await
+        .unwrap();
+
+        // What the engine says about a load, up to the refusal (or for `secs`).
+        async fn until_refused(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>, secs: u64) -> (Vec<String>, Option<(String, bool)>) {
+            let mut said = Vec::new();
+            let all = async {
+                while let Some(e) = rx.recv().await {
+                    match e {
+                        EngineEvent::Refused { uri, granted, .. } => return Some((uri, granted)),
+                        EngineEvent::Loading { uri } => said.push(format!("loading {uri}")),
+                        EngineEvent::Unavailable => said.push("unavailable".into()),
+                        EngineEvent::Playing { uri, .. } => said.push(format!("playing {uri}")),
+                        _ => {}
+                    }
+                }
+                None
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(secs), all).await.unwrap_or(None);
+            (said, refused)
+        }
+
+        // An account that has been given no key: told at once, and nothing else is tried.
+        let started = std::time::Instant::now();
+        engine.load(&json!({ "uris": uris }), PlayMode::default()).unwrap();
+        let (said, refused) = until_refused(&mut rx, 20).await;
+        assert_eq!(refused, Some((uris[0].clone(), false)), "the first song's key is refused, and it's said so: {said:?}");
+        assert!(started.elapsed() < Duration::from_secs(8), "at once, not after searching the file: {:?}", started.elapsed());
+        let (after, again) = until_refused(&mut rx, 5).await;
+        assert!(again.is_none() && !after.iter().any(|s| s.starts_with("loading") || s == "unavailable"), "the queue isn't run through: {after:?}");
+        assert!(!said.contains(&"unavailable".to_string()), "and the song isn't called unavailable: {said:?}");
+        println!("ok  no key given yet: refused at once ({:?}), nothing skipped", started.elapsed());
+
+        // With its keys, the same song plays.
+        std::fs::remove_file(&flag).unwrap();
+        engine.load(&json!({ "uris": [uris[0]] }), PlayMode::default()).unwrap();
+        assert!(wait_for(&mut rx, |e| matches!(e, EngineEvent::Playing { .. })).await, "plays once keys are given");
+        assert!(librespot_playback::player::key_granted());
+        println!("ok  plays with its key");
+
+        // Refused after that: asked again twice, 3 s and 7 s later, before it's reported.
+        std::fs::write(&flag, b"").unwrap();
+        let started = std::time::Instant::now();
+        engine.load(&json!({ "uris": [uris[1], uris[2]] }), PlayMode::default()).unwrap();
+        let (said, refused) = until_refused(&mut rx, 40).await;
+        let _ = std::fs::remove_file(&flag);
+        engine.spirc.pause().ok();
+        assert_eq!(refused, Some((uris[1].clone(), true)), "refused on an account that gets keys: {said:?}");
+        assert!(started.elapsed() >= Duration::from_secs(10), "after waiting and asking again: {:?}", started.elapsed());
+        assert!(!said.iter().any(|s| s == "unavailable" || s.contains(&uris[2])), "nothing skipped meanwhile: {said:?}");
+        println!("ok  held back for a while: asked again, then said ({:?})", started.elapsed());
+    }
+
     /// The connection to Spotify ending mid-song (Spotify closes it every few hours;
     /// here the session is shut down by hand): the engine says it's lost at once, not
     /// when the song's next event comes (which was up to a song later), and a new
@@ -691,7 +795,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let body = crate::recover::resume_body("", &uri, 60_000).unwrap();
+        let body = crate::recover::resume_body("", &[], &uri, 60_000).unwrap();
         engine.load(&body, PlayMode::default()).unwrap();
         let at = tokio::time::timeout(Duration::from_secs(25), async {
             while let Some(e) = rx.recv().await {

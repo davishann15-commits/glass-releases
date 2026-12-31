@@ -39,7 +39,8 @@ final class LyricsUITests: XCTestCase {
     func testWordTimedLyricsAndSeeking() {
         launch(["-lyrics", "word", "-demoAt", "68000", "-demoPaused"])
         XCTAssertTrue(any("lyrics / syllable sync").waitForExistence(timeout: 15), "the word sync replaced LRCLIB's line sync")
-        XCTAssertTrue(app.links["lrc.red"].firstMatch.exists, "lrc.red is credited with a link")
+        // (A SwiftUI link is a button to accessibility from iOS 26.)
+        XCTAssertTrue(app.links["lrc.red"].firstMatch.exists || app.buttons["lrc.red"].firstMatch.exists, "lrc.red is credited with a link")
         // Two voices at once: both lines are marked as being sung.
         let duet = any("We let the evening carry us")
         let next = any("drifting softly past the moon")

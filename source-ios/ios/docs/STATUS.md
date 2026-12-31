@@ -233,17 +233,232 @@ Running record of what's built and verified, newest last. The parity ledger
   `cargo check --all-targets` clean; UI tests `PolishUITests` (playlist pane, swipe right,
   browse a device and get songs) and the rest of the suite.
 
+## 2026-12-30 (later): pausing when locked, "can't connect" until Glass was killed
+
+From a report by the owner of a phone, Glass's own logs (Mac and simulator), and a
+signed-in simulator. Both apps share the causes and the fixes unless it says iPhone.
+
+- **Nothing connected after a while away, until Glass was killed.** The hour an access
+  token is good for was timed with `Instant`, which stands still while the device sleeps:
+  Glass went on using an expired one, and Spotify answered "Bad credentials" to
+  everything (251 times in one night). `auth::Held` goes by the wall clock too, and a
+  token Spotify refuses is replaced and the connection tried once more (`Auth::connect`).
+- **Connections that died in the background** went unnoticed, and the next try could be
+  two minutes off. `recover::Pulse` notices a suspension; after a minute or more
+  everything connects again at once (`woke`), as it does on coming to the front and
+  when the network changes (iPhone: `NetworkWatch`). Signing in with the saved session
+  is tried for as long as Glass runs.
+- **A song played from a list** (search, a single song, an artist's songs) has the
+  placeholder `spotify:web-api` for a context. Asking Spotify for it gets 400, so such a
+  song never carried on after a reconnect (shown playing, silent), and nothing followed
+  the list's last song, autoplay or not. The list itself is played again now
+  (`recover::resume_body`, `Playback::list`), and autoplay goes by the last song
+  (`ResolveContext::resolve_uri`). A playlist that can't be opened again ends as its
+  song alone (`recover::simpler`).
+- **Pauses nobody asked for:** Connect losing track of this device was taken for another
+  one taking over; an empty state from Spotify made Glass count as not playing, and
+  iPhone's audio session was let go 35 s later; the lock screen's controls went away
+  while the player was replaced. While something is to play and doesn't sound yet, iOS is
+  asked for background time (`waiting_to_sound`).
+- The log says what starts and stops the music: the app ("told by the app"), or another
+  Spotify app on the account ("told by Spotify", with the start of its device ID).
+- Album colors apply to the whole app by default (they kept to Now Playing and the player
+  bar). On the desktop, settings from before change over once (`SETTINGS_VERSION` 3); on
+  iPhone a choice made in the theme panel is kept.
+- Tried on the signed-in simulator (iOS 27.2): stopped for 95 s with a refused token,
+  then opened and Play pressed: playing after 3 s; the same in the middle of a song: it
+  carries on by itself after 4 s; the same from the lock screen's Play. Locked: a song
+  ending, a network change, five quick skips, pause and play. A lone song is followed by
+  similar ones. **Not tried:** a real iPhone left locked overnight, and a real change
+  from Wi-Fi to cellular (the simulator was told of one).
+- For such runs (debug builds): `GLASS_DO=<file>` takes orders from a script
+  (`bridge::take_orders`), `GLASS_STALE_TOKEN=<file>` spoils the access token once the
+  file is there.
+
+## 2026-12-30: the first TestFlight upload
+
+- `ios/scripts/testflight.sh` archives, signs for distribution and uploads (BUILD.md ▸
+  TestFlight): the version goes up as numbers only (1.0.0, the project's build number),
+  the bundle ID and team come from `GLASS_BUNDLE` and `GLASS_TEAM`, debug symbols stay
+  here unless asked for, `--internal` makes a build for internal testers only.
+- `Glass/Resources/PrivacyInfo.xcprivacy`, which App Store Connect asks of every upload:
+  no tracking, nothing collected, and the reasons for the two kinds of call Apple lists
+  that the app makes (checked against the Release binary's imports: `UserDefaults`, and
+  `stat` and its relatives; no boot time, disk space or keyboard calls. The widgets make
+  none).
+- Checked for what an upload is turned down for: no private API or selector in the
+  Swift code; the only permission asked for is the local network, which has its sentence;
+  a 1024-pixel icon without transparency; a launch screen; all four orientations on
+  iPad; built with Xcode 27.2 for iOS 17 and later; no in-app updater on iPhone.
+- `ITSAppUsesNonExemptEncryption` is no longer set in `project.yml`: Glass carries
+  encryption code of its own, and the export question is answered in App Store Connect
+  for each build.
+- An unsigned archive with the script's settings builds: 1.0.0 (4) in the app and its
+  widgets, arm64, the privacy manifest inside.
+- Signed for the App Store by a paid team, as `app.glass.player.ios` (its widgets
+  `.widgets`, its group `group.app.glass.player.ios`): `testflight.sh --keep --internal`
+  gives `build/testflight/Glass.ipa`, 1.0.0 (4), Apple Distribution, store profiles
+  without devices, `get-task-allow` off, the app group in both, the signature verifies,
+  none of this Mac's paths in the binary. Two things on the way: the team showed as a
+  free Personal Team in Xcode until its account was signed in afresh, and the app group
+  had to be registered on Apple's site by hand (BUILD.md says how; the script now says
+  so too). `app.glass.ios` itself is another team's, so TestFlight has its own bundle
+  ID, and a TestFlight copy sits beside a sideloaded one on the phone.
+- Uploaded: 1.0.0 (4), for internal testers only, to the app record "Glass: Music
+  Player" (`testflight.sh --reuse --internal`). Apple took it without a warning: the
+  upload shows as Complete, and so the CarPlay scene without its entitlement is no
+  obstacle to an upload. With the export question answered in App Store Connect the
+  build went to "Ready to Test", and in the internal group "Glass Testers" (which gets
+  every later upload by itself) to "Testing".
+- **Not checked:** the TestFlight build running on an iPhone. It is the same code as
+  the sideloaded beta.25 under another bundle ID and Apple's signing, and nothing in
+  the code names the bundle ID where it matters (the Keychain entry and the sign-in
+  link keep their names; the app group follows the bundle ID), but nobody has opened
+  it yet.
+- The listing calls Glass a music player that supports Spotify, not a Spotify app
+  (BUILD.md has the words).
+- For external testers Apple reviews the build; BUILD.md says what in Glass that review
+  is likely to object to. Internal testers need no review.
+
+## 2026-12-18: "no song plays, says song is unavailable" on other people's accounts
+
+- The log from an affected iPhone (beta.25; US Premium account): Spotify answered every
+  request for a song's key with a refusal (`error audio key 0 1`, 37 of 37), so nothing
+  could be decrypted; the player called each song unavailable and Connect went on to the
+  next, a song every 1 to 4 seconds through the queue. The same happens in every app built
+  on librespot (its issue 1649): Spotify is ending this way of playing, account by account,
+  has said so, and doesn't let an account back in. An account that still gets keys can be
+  refused them for a while after asking for many at once, which that skipping did.
+- The player now reports a refused key as that (`LoadError::Refused`,
+  `PlayerEvent::Refused`, `EngineEvent::Refused`; `vendor/librespot-playback/GLASS.md`):
+  at once, without fetching and searching the file, without skipping, marking songs
+  unavailable or deleting a downloaded song's file; an account that has been given keys
+  waits and asks again first.
+- Both apps (`recover::Keys`, `key_refused`): a passing refusal pauses and says "Spotify
+  isn't letting this iPhone play right now". An account that gets no keys plays on another
+  of its devices from then on, with Glass as the remote (`elsewhere`, `play_elsewhere`,
+  `recover::other_device`): the engine is let go, the song carries on on the Spotify app
+  when it's listed (a phone or tablet here, a computer on the desktop; never a speaker
+  nobody picked), a device picked in Devices is used from then on, and with none around
+  the song waits two minutes while a notice offers *Open Spotify* (`CoreEvent::PlaysElsewhere`,
+  `ElsewhereNotice`). A Spotify app iOS has put to sleep is still listed, and may take a
+  Play and do nothing: every Play sent to another device in this mode is watched
+  (`recover::Sent`, 8 s) until Spotify shows that device playing; one that doesn't start
+  is left out, the notice comes back, and it's asked again when Glass returns to the
+  front or Play is pressed. The notice closes by itself once a device takes the song,
+  and "nowhere to play" is only said once the list of devices is a current one (it's
+  asked for once a minute otherwise, so the Spotify app may be there unseen).
+- Which device is taken without asking (`recover::other_device`, `recover::Here`): the
+  one that's active already; else, among devices of this device's kind that can play and
+  aren't another player like Glass (`like_glass`: it's refused keys there too; such
+  players report no brand, which `sp::player::device_json` now passes on with the model,
+  software, `can_play` and `is_offline`), the only phone or tablet on an iPhone, and on a
+  computer the one that goes by this computer's name (the Spotify app next to Glass does).
+  Never a guess between several, or somebody else's PC. A device picked in Devices is kept
+  for next time when it's of this device's kind (`Settings::elsewhere_device`).
+- An account whose songs have played in Glass (`Settings::had_keys`) isn't written off
+  for one refusal right after launch: that's a passing one first, and only the third in
+  a row makes it an account that plays elsewhere (and forgets `had_keys`, so the next
+  launch knows at once).
+- The log no longer fills with the decoder's notes (20,000 lines in five minutes there).
+- Tests: desktop `ui/tests.rs` (a key held back, an account given none, no other device,
+  a device picked in Devices, a song that waited too long for one, a device that takes a
+  Play and stays silent) and `recover`;
+  `PolishUITests.testAccountThatPlaysElsewhereIsTold`. `live_refused_key` (opt-in)
+  rehearses a refusal against Spotify on an account that gets its keys: in a debug build,
+  keys count as refused while the file named by `GLASS_REFUSE_KEYS` exists (the desktop
+  with `cargo run`, the simulator with `SIMCTL_CHILD_GLASS_REFUSE_KEYS`).
+- The iPhone core's own flow (the device asleep, coming back to the front) has no test
+  of its own: it's the desktop's logic, which has, plus those two steps.
+- Rehearsed against Spotify on 2026-12-19, on an account that gets its keys, with the
+  debug switch: `live_refused_key` (refused at once with nothing skipped, plays with its
+  key, held back: asked again, then said after 11 s); `live_play_elsewhere` (the Spotify
+  app on this Mac is the device picked; a Play sent to it while nothing was active showed
+  as playing 1.1 s later; pause and play from here; once it has quit it's no longer
+  listed). In the iPhone app on a simulator (no Spotify app there): the notice, *Open
+  Spotify* saying it isn't installed, the Mac picked in Devices taking the waiting song,
+  play, skip and pause from Glass, and after Spotify quit and came back the song carrying
+  on by itself from where it was while the notice closed. That run found one fault, now
+  fixed: *Open Spotify* without Spotify installed gave the waiting song up, so the device
+  picked next didn't start it.
+- Built-in GraphQL hashes updated to Spotify.app 1.3.13's (`searchDesktop`, `browsePage`):
+  Spotify updated itself on the Mac used for that rehearsal, and the test that compares
+  them with the installed app failed in both suites. Checked read-only first
+  (`live_routes`): all 35 routes answer the same with the old hashes and the new.
+- **Not checked on an account Spotify has cut off**, and not with the Spotify app on the
+  same iPhone (a simulator has none): that a song really starts there, and how Spotify
+  answers a Play sent to an app that's asleep. The desktop app's own window wasn't
+  driven in that rehearsal either: its parts were (the two live tests and `ui/tests.rs`).
+  VALIDATION.md 22.
+
+## 2026-12-16: the car without Apple's entitlement, iPhone Duo, lyrics into the visualizer
+
+- The lyrics fade and blur into the visualizer on iOS and the desktop instead of stopping
+  at a hard edge (`LyricsPane`, `src/ui/nowplaying.rs`).
+- The car on an ordinary iPhone: lyrics as the Now Playing picture, a Live Activity and
+  widgets (`CarDisplays`, `CarCard`, `GlassWidgets/`), kept up to date while the phone is
+  locked. Glass as a CarPlay audio app (`CarApp`) is written for an install that has
+  Apple's entitlement; free accounts can't get it. Details: BUILD.md ▸ CarPlay.
+- iPhone Duo layouts for every way of holding it (ARCHITECTURE.md ▸ Layouts). With them,
+  for every device: no more `UIScreen.main`; the assistant's column is Glass's own (the
+  system's inspector opened by itself on the Duo); narrow wide bars drop the volume so the
+  song's title fits; "visuals" is lit only while the visualizer is on screen; names and
+  counts under a page's title share a line.
+- Fixed a freeze that beta.24 has too: scrolling a page (Home, a playlist, an artist) could
+  lock the app up (iOS 26; not seen on 27.2; 17 and 18 untried). Pages were a `LazyVStack`
+  of a few very different blocks. It guesses its height from their average (2256, 1896,
+  1664, then 1487 pt for one playlist), and while it was guessing, anything redrawn in it
+  could set it laying itself out without end: the playing song's bars and the titles'
+  blinking cursor most often. Pages and search are a plain `VStack` now (shelves and grids
+  in them are lazy themselves), and Core Animation moves the bars and the cursor, so
+  nothing in a list redraws on a timer. `testListsKeepScrolling` watches for it.
+- Pages no longer run past the screen's edge when the action row is too wide for it (an
+  artist's: play, shuffle, Following): shuffle drops its name there. The song's row in Now
+  Playing can be pulled down to close it, as the rest of the top could; on a folded Duo
+  that row is all there is. Sheets keep clear of the Duo's clock when the keyboard lifts them.
+- The cover and controls only: tap the cover, or the lit lyrics/queue/… button, on every
+  device. (On wide screens tapping the cover used to open the album; it's in the ⋯ menu.)
+- iPhone Duo: Now Playing can be arranged by hand, piece by piece, for each way of holding
+  the phone (ARCHITECTURE.md ▸ Layouts). The side buttons no longer run under the camera's
+  hole with the folded phone on its side.
+
+## 2026-12-31: Rustify playback on iPhone, and 1.0.0-beta.25
+
+- Playback on iPhone now runs on the vendored Rustify stack: PlayPlay key derivation and
+  streams (`rustify-core`), decoding and output (`rustify-audio`; Symphonia plus CoreAudio's
+  AVAudioSession/RemoteIO), queue/transport (`rustify-player`) and a same-account Spotify
+  Connect receiver. `librespot-playback`, `librespot-connect` and `rodio` are no longer
+  linked; `librespot-core/audio/metadata/protocol/oauth` remain for the shared data
+  services, OAuth and downloads, as on the Mac.
+- The engine keeps the fast-first-track path: the tapped song starts from one metadata
+  lookup while the full context loads behind it (`AdoptContext`), with a 10-minute context
+  cache; playlist/library paging runs concurrently.
+- Local files and the DJ's voice clips now play through Rustify's audio output; the
+  six-band EQ, mono downmix and the visualizer run on Rustify's output for Spotify songs.
+  A refused PlayPlay key is retried after 3 s and 7 s on an account that has had keys;
+  a never-granted account is reported at once, without skipping the queue, so the existing
+  "play on another device" fallback works. The refusal behaviour was verified with a
+  forced refusal in a debug build, not on a no-key account.
+- Verified on the iPhone: engine ready 1–2 s after launch, the first track of Liked Songs
+  (1,667 tracks) playing in under a second with the context adopted behind it, and a
+  second track from the same context instant; `cargo test` 306 passed, 19 ignored;
+  Release 1.0.0-beta.25 (6) uploaded to internal TestFlight. The public beta.25 IPA is
+  built ad hoc with `ios/scripts/package-ipa.sh`; the complete source is in
+  glass-releases/source-ios.
+- Still not wired: the DJ's spoken narration, gapless (the setting is ignored), and the
+  Downloads page still writes the older librespot cache, which the Rustify player does
+  not consume.
+
 ## Not done / needs you
 
 - Everything in VALIDATION.md "Needs a real iPhone" (no device attached here).
 - Real Spotify writes (reorder, save to Spotify, likes by the assistant) and the real
   ChatGPT/OpenAI flows weren't run against your accounts.
 - A signed archive: signing needs your team; nothing about signing is stored.
-- Distribution: 1.0.0-beta.23 is published as an unsigned .ipa (prerelease `ios-v1.0.0-beta.23`
-  on glass-releases, not marked latest so the Mac updater's feed is untouched), together with Mac
-  1.0.0-beta.23 from the same commit (both speak sharing protocol 4), with its complete
-  source in glass-releases/source-ios (LAME is linked statically; the source meets the LGPL's
-  relinking requirement). The provider constraints in ARCHITECTURE.md still apply.
+- Distribution: 1.0.0-beta.25 is published as an ad hoc .ipa (prerelease `ios-v1.0.0-beta.25`
+  on glass-releases, not marked latest so the Mac updater's feed is untouched), with its
+  complete source in glass-releases/source-ios (LAME is linked statically; the source meets
+  the LGPL's relinking requirement). The provider constraints in ARCHITECTURE.md still apply.
 
 ## Build notes
 

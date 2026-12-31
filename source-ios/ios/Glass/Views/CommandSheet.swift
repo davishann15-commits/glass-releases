@@ -35,9 +35,9 @@ struct CommandSheet: View {
         Command(name: "like current song", words: "save heart", key: "⌥ ⇧ B") { s in
             if let uri = s.playback?.item?.uri, !uri.isEmpty { s.toggleSaved(uri) }
         },
-        Command(name: "queue", words: "up next", key: "⌥ ⇧ Q") { s in s.nowPlayingView = .queue; s.nowPlayingOpen = true },
-        Command(name: "devices", words: "connect speaker phone", key: "⌥ ⇧ D") { s in s.nowPlayingView = .devices; s.nowPlayingOpen = true },
-        Command(name: "lyrics", words: "words karaoke", key: "") { s in s.nowPlayingView = .lyrics; s.nowPlayingOpen = true },
+        Command(name: "queue", words: "up next", key: "⌥ ⇧ Q") { s in s.open(.queue) },
+        Command(name: "devices", words: "connect speaker phone", key: "⌥ ⇧ D") { s in s.open(.devices) },
+        Command(name: "lyrics", words: "words karaoke", key: "") { s in s.open(.lyrics) },
         Command(name: "now playing", words: "current track screen", key: "⌥ ⇧ J") { $0.nowPlayingOpen = true },
         Command(name: "theme panel", words: "colors appearance opacity", key: "⌘ T") { $0.themePanel = true },
         Command(name: "library", words: "music playlists", key: "⌥ ⇧ 0") { $0.push(.library) },
@@ -121,7 +121,7 @@ struct CommandSheet: View {
         .background(look.background.ignoresSafeArea())
         .foregroundStyle(look.foreground)
         .onAppear { focused = true }
-        .presentationDetents([.medium, .large])
+        .halfSheet()
     }
 
     private func row(_ h: Hit, on: Bool) -> some View {
@@ -237,8 +237,8 @@ struct KeyCommands: View {
             key("Repeat", "r", .command) { store.core.cycleRepeat() }
             key("Like current song", "b", [.option, .shift]) { if let u = store.playback?.item?.uri, !u.isEmpty { store.toggleSaved(u) } }
             key("Now Playing", "j", [.option, .shift]) { store.nowPlayingOpen.toggle() }
-            key("Queue", "q", [.option, .shift]) { store.nowPlayingView = .queue; store.nowPlayingOpen = true }
-            key("Devices", "d", [.option, .shift]) { store.nowPlayingView = .devices; store.nowPlayingOpen = true }
+            key("Queue", "q", [.option, .shift]) { store.open(.queue) }
+            key("Devices", "d", [.option, .shift]) { store.open(.devices) }
             key("Search Spotify", "l", .command) { store.tab = .search; store.paths[.search] = [] }
             key("Home", "h", [.option, .shift]) { store.push(.home) }
             key("Library", "0", [.option, .shift]) { store.push(.library) }

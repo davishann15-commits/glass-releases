@@ -6,6 +6,8 @@ import SwiftUI
 /// the close button) are left out; they're listed in ios/docs/PARITY.md.
 struct SettingsScreen: View {
     @Environment(Store.self) private var store
+    @AppStorage(CarOptions.cardKey) private var carCard = true
+    @AppStorage(CarOptions.activityKey) private var carActivity = CarOptions.Activity.car.rawValue
 
     var body: some View {
         @Bindable var store = store
@@ -333,8 +335,41 @@ struct SettingsScreen: View {
                     store.editSettings { $0.trackNotifications = v }
                 })).labelsHidden()
             },
-            toggle("Match Now Playing to the album's colors", "Now Playing, its lyrics and visualizer, and the player bar take their colors from the cover of what's playing.", \.albumColors),
+            toggle("Match colors to the album cover", "The whole app takes its colors from the cover of what's playing. The theme panel's album tab can keep them to Now Playing and the player bar.", \.albumColors),
             toggle("Show the visualizer under the lyrics", "Follows the audio played on this device. The waveform button on Now Playing switches it too.", \.visualizer),
+        ]))
+
+        // iPhone Duo
+        if store.posture != nil {
+            let layouts = NowLayouts.shared
+            var duo: [SRow] = [
+                row("Arrange Now Playing", "Drag, resize, add and take away everything on it. Each way of holding the phone has its own arrangement, and so does the screen with only the cover and controls: fold or turn the phone while arranging to go on with another. Also in Now Playing's ⋯ menu.") {
+                    BracketButton(title: "Arrange") { store.nowPlayingOpen = true; store.arranging = true }
+                },
+                row("Cover and controls only", "Where Now Playing leaves out the lyrics, queue and so on. Tapping the cover, or the lit button beside it, switches too.") { EmptyView() },
+            ]
+            for p in Posture.allCases where p == p.flat {
+                duo.append(row(p.name.prefix(1).uppercased() + p.name.dropFirst()) {
+                    Toggle(p.name, isOn: Binding(get: { layouts.coverOnly(p) }, set: { layouts.setCoverOnly(p, $0) })).labelsHidden()
+                })
+            }
+            for p in Posture.allCases where layouts.isOwn(p) {
+                duo.append(row("Your arrangement: \(p.name)") { BracketButton(title: "Reset") { layouts.forget(p) } })
+            }
+            out.append(Section(title: "iPhone Duo", rows: duo))
+        }
+
+        // In the car
+        out.append(Section(title: "In the car", rows: [
+            row("Lyrics on the Now Playing screen", "With CarPlay connected, the cover on the car's Now Playing screen becomes the lyrics, line by line, in the album's colors.") {
+                Toggle("Lyrics on the Now Playing screen", isOn: Binding(get: { carCard }, set: { CarOptions.set($0, CarOptions.cardKey) })).labelsHidden()
+            },
+            row("Live lyrics", "The line being sung as a Live Activity: on the car's Dashboard (iOS 26 and later), the Lock Screen and the Dynamic Island. iOS starts one only while Glass is open, or from one of its widgets.") {
+                ChipPicker(options: CarOptions.Activity.allCases.map { ($0.rawValue, $0.title) }, selected: carActivity) { CarOptions.set($0, CarOptions.activityKey) }
+            },
+            row("Widgets for the car", CarStore.folder == nil
+                ? "Glass's widgets can't show anything on this install: it was signed without the app group they read from. Install it again with a tool that keeps app groups, with its extensions left in."
+                : "Lyrics, up next, playlists and a player. Choose them in iOS Settings › General › CarPlay › your car › Widgets (iOS 26 and later). They work on the Home Screen too.") { EmptyView() },
         ]))
 
         // Playback

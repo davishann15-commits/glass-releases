@@ -5,14 +5,9 @@
 //! plays on this computer, and again on the new default device when the
 //! system output changes.
 
-use crate::config::EQ_BANDS;
-use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Type};
-use librespot_playback::audio_backend::{Sink, SinkResult};
-use librespot_playback::convert::Converter;
-use librespot_playback::decoder::AudioPacket;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Every song reaches the sink at 44.1 kHz (Glass's librespot resamples local files to it).
 const SAMPLE_RATE: f64 = 44_100.0;
@@ -45,11 +40,22 @@ impl DspParams {
             self.version.fetch_add(1, Ordering::Release);
         }
     }
-    fn get(&self) -> DspState {
+    pub fn get(&self) -> DspState {
         *self.state.lock().unwrap()
     }
 }
 
+// The desktop's librespot sink wrapper (EQ + mono + limiter on the audio thread).
+// iOS uses rustify-audio's own output callback instead (see src/rustify_engine.rs).
+#[cfg(not(glass_mobile))]
+mod desktop {
+    use super::*;
+    use crate::config::EQ_BANDS;
+    use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Type};
+    use librespot_playback::audio_backend::{Sink, SinkResult};
+    use librespot_playback::convert::Converter;
+    use librespot_playback::decoder::AudioPacket;
+    use std::time::{Duration, Instant};
 type Filter = DirectForm2Transposed<f64>;
 
 /// Opens the output.
@@ -316,7 +322,12 @@ impl Sink for DspSink {
     }
 }
 
-#[cfg(test)]
+}
+
+#[cfg(not(glass_mobile))]
+pub use desktop::DspSink;
+
+#[cfg(all(test, not(glass_mobile)))]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex as StdMutex};

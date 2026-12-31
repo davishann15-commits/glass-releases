@@ -98,6 +98,29 @@ final class PolishUITests: XCTestCase {
 
     /// A Spotify Free account: Glass opens and browses as for anyone; a song from Spotify
     /// says it needs Premium instead of playing. (The demo has no account to log out of.)
+    /// An account Spotify gives no keys for Glass's own player (`-playsElsewhere`, with
+    /// the device its music moved to, or none): the notice says why, and what to do.
+    func testAccountThatPlaysElsewhereIsTold() {
+        launch(["-playsElsewhere"])
+        let alert = app.alerts["Spotify won't play this account inside Glass"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 20))
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "open Spotify on this iPhone, come back")).firstMatch.exists)
+        XCTAssertTrue(alert.buttons["Open Spotify"].exists)
+        shot("polish-5-plays-elsewhere")
+        alert.buttons["Not now"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "the song that waited is let go")
+        app.terminate()
+
+        launch(["-playsElsewhere", "Kitchen iPad"])
+        let told = app.alerts["Spotify won't play this account inside Glass"]
+        XCTAssertTrue(told.waitForExistence(timeout: 20))
+        XCTAssertTrue(told.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "now plays on Kitchen iPad, with Glass as its remote")).firstMatch.exists)
+        XCTAssertFalse(told.buttons["Open Spotify"].exists)
+        told.buttons["OK"].tap()
+        XCTAssertTrue(told.waitForNonExistence(timeout: 5))
+    }
+
     func testFreeAccountBrowses() {
         launch(["-demoFree", "-route", "playlist"])
         let song = app.staticTexts["Golden Hour"].firstMatch

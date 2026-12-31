@@ -35,9 +35,9 @@ final class Look {
     /// Album colors: the playing cover's palette applied to the theme (nil: off, or not ready).
     var album: AlbumColorsModel?
     var albumWash: [Color] { album.map { $0.wash.compactMap { Color(css: $0) } } ?? [] }
-    /// Where album colors apply: Now Playing and the player bar (the desktop's way), or
-    /// the whole app. Kept on this device.
-    var albumScope: AlbumScope = AlbumScope(rawValue: UserDefaults.standard.string(forKey: AlbumScope.key) ?? "") ?? .nowPlaying {
+    /// Where album colors apply: the whole app (the default), or Now Playing and the
+    /// player bar only. Kept on this device once chosen.
+    var albumScope: AlbumScope = AlbumScope(rawValue: UserDefaults.standard.string(forKey: AlbumScope.key) ?? "") ?? .everywhere {
         didSet { UserDefaults.standard.set(albumScope.rawValue, forKey: AlbumScope.key) }
     }
     /// Album colors are on and apply everywhere right now.

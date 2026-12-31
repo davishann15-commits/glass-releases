@@ -40,12 +40,17 @@ pub enum Load {
 /// The engine status while the engine can't start (it's tried again by itself).
 const ENGINE_FAILED: &str = "Can't connect to Spotify.";
 /// The engine's status for an account that isn't Premium (Settings, Devices).
+/// The engine's status once Spotify has refused this account its keys (see `App::elsewhere`).
+const NO_KEYS: &str = "Spotify doesn't let this account play inside Glass itself. Songs play on another device, like the Spotify app, with Glass as the remote.";
 const NEEDS_PREMIUM: &str = "Spotify plays songs only for Premium accounts. Browsing, Local Files and Download as work without it.";
 
 #[derive(Default)]
 pub struct Playback {
     pub item: Option<Arc<Value>>,
+    /// What it plays in ("" for songs played as a list: see `list`).
     pub context_uri: String,
+    /// The songs last played as a list from here, to carry on with them.
+    pub list: Vec<String>,
     pub is_playing: bool,
     pub progress_ms: u64,
     pub progress_at: Option<Instant>,
@@ -104,6 +109,8 @@ impl PendingPlay {
 /// that are about its windows (those are Swift's own business on iOS).
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// The Spotify app is being opened, for the song that waits for it (`play_elsewhere`).
+    OpeningSpotify,
     PlayContext {
         context: String,
         track: Option<String>,
@@ -368,7 +375,10 @@ pub enum Msg {
     Devices(Value),
     Saved(Vec<(String, bool)>),
     SavedFailed(Vec<String>),
-    EngineReady(Result<Engine, String>),
+    /// An engine start's outcome, and which start it was (`MobileApp::engine_gen`).
+    EngineReady(u64, Result<Engine, String>),
+    /// The network came back, or changed (Wi-Fi to cellular, say).
+    NetworkChanged,
     Engine(EngineEvent),
     Done {
         toast: Option<String>,
@@ -377,6 +387,13 @@ pub enum Msg {
         navigate: Option<Route>,
     },
     Failed(String),
+    /// A Play sent to another device (see `App::play_elsewhere`) didn't get there.
+    ElsewhereFailed {
+        device: String,
+        body: Value,
+        shuffle: Option<bool>,
+        why: String,
+    },
     DjClips(u64, Result<Option<crate::dj::Voice>, String>),
     LocalScanned(Vec<LocalTrack>),
     Lyrics {
@@ -472,6 +489,19 @@ pub struct MobileApp {
     pub auth_error: Option<String>,
     signin_gen: u64,
     resume_retry: Option<(Instant, u32)>,
+    /// Counts engine starts; only the last one's outcome is taken.
+    engine_gen: u64,
+    engine_start: Option<tokio::task::AbortHandle>,
+    /// The saved session is being signed in with now.
+    resuming: bool,
+    /// The engine's player is playing a song now, by its own account (what Spotify's
+    /// state says about this iPhone lags behind it, or is missing).
+    sounding: bool,
+    /// What the bar shows played on this iPhone when it was last known where it played:
+    /// it still belongs here while the engine is being replaced.
+    was_here: bool,
+    /// Notices that iOS had suspended the app.
+    pulse: recover::Pulse,
     engine_retry: Option<(Instant, u32)>,
     /// An engine is being started (one at a time).
     engine_launching: bool,
@@ -486,6 +516,29 @@ pub struct MobileApp {
     load_watch: Option<recover::Asked>,
     /// Playback here that failed lately (see `playback_failed`).
     play_failures: recover::Failures,
+    /// Spotify refusing songs their keys (see `key_refused`).
+    keys: recover::Keys,
+    /// Spotify gives this account no keys (`recover::Refusal::Account`): until Glass is
+    /// opened again there's no engine, this iPhone isn't a device of its own, and
+    /// songs play on another of the account's devices, which Glass controls. A Play
+    /// with no such device around waits in `pending_play` for one to show up.
+    pub(crate) elsewhere: bool,
+    /// This iPhone's own Connect device while it had one (Spotify lists it for a
+    /// while after it's gone).
+    pub(crate) own_device: Option<String>,
+    /// The device picked in Devices since (see `recover::other_device`).
+    chosen_device: Option<String>,
+    /// A device that's listed but didn't take a Play (its app is asleep): not tried
+    /// again until Glass comes back to the front, or Play is pressed.
+    asleep_device: Option<String>,
+    /// The Play sent to another device, until that device is seen playing.
+    sent_elsewhere: Option<recover::Sent>,
+    /// The device the last one went to: a change of device is said.
+    elsewhere_on: Option<String>,
+    /// When Spotify's list of devices last came (it's asked for once a minute while
+    /// nothing needs it), and whether "no device to play on" waits for a current one.
+    devices_at: Option<Instant>,
+    notice_owed: bool,
     /// What's next on this iPhone's own Connect device (librespot's list: URI, and
     /// whether the user queued it), while it plays. `None` otherwise.
     pub(crate) upcoming: Option<Vec<(String, bool)>>,
@@ -583,6 +636,7 @@ impl MobileApp {
         let log = NetLog::default();
         let config = ConfigStore::load();
         let lyrics = crate::lyrics_app::LyricsCore::new(&config.lyrics().contact, &settings.proxy, log.clone(), demo);
+        let chosen_device = Some(settings.elsewhere_device.clone()).filter(|d| !d.is_empty());
         let mut app = Self {
             rt,
             tx,
@@ -609,6 +663,12 @@ impl MobileApp {
             resume_retry: None,
             engine_retry: None,
             engine_launching: false,
+            engine_gen: 0,
+            engine_start: None,
+            resuming: false,
+            sounding: false,
+            was_here: false,
+            pulse: Default::default(),
             data_gen: 0,
             invalidated: Vec::new(),
             api: None,
@@ -618,6 +678,15 @@ impl MobileApp {
             pending_play: None,
             load_watch: None,
             play_failures: Default::default(),
+            keys: Default::default(),
+            elsewhere: false,
+            own_device: None,
+            chosen_device,
+            asleep_device: None,
+            sent_elsewhere: None,
+            elsewhere_on: None,
+            devices_at: None,
+            notice_owed: false,
             upcoming: None,
             queue_meta: HashMap::new(),
             downloads: Downloads::load(),
@@ -726,7 +795,14 @@ impl MobileApp {
         self.publish();
         loop {
             let wait = self.next_wake();
-            match rx.recv_timeout(wait) {
+            let next = rx.recv_timeout(wait);
+            // Before anything asked for: a Play from the lock screen, which iOS wakes
+            // Glass up for, mustn't go to a player whose connection died in its sleep.
+            let gap = self.pulse.beat();
+            if gap.total() > wait + recover::DEAD_AFTER {
+                self.woke(gap);
+            }
+            match next {
                 Ok(Msg::Shutdown) => break,
                 Ok(m) => {
                     self.handle(m);
@@ -746,6 +822,64 @@ impl MobileApp {
             self.publish();
         }
         self.save_now();
+    }
+
+    /// The app stood still for a while: iOS had it suspended (it was in the background
+    /// with nothing playing). Its connections are dead by now, though nothing says so
+    /// until a request on them has waited out its time limit, and what was to be tried
+    /// again later is due.
+    fn woke(&mut self, gap: recover::Gap) {
+        if self.demo {
+            return;
+        }
+        let secs = gap.total().as_secs();
+        log::info!("back after {secs} s suspended (asleep for {} s of it): connecting again", gap.asleep.as_secs());
+        if self.pb.is_playing && self.is_local() {
+            // Suspended in the middle of a song (it had stalled, or iOS stopped it):
+            // it goes on where it was, not where the clock got to meanwhile.
+            self.pb.progress_ms = self.pb.position().saturating_sub(gap.awake.as_millis() as u64);
+            self.pb.progress_at = Some(Instant::now());
+        }
+        self.connect_again(gap.total() < recover::RESUME_WITHIN);
+        // Pages from before are read again as they're shown.
+        if gap.total() > Duration::from_secs(300) {
+            self.fetched_at.clear();
+        }
+    }
+
+    /// Every connection is given up and made again: they're dead, or will be shortly.
+    /// `resume`: a song that was playing here carries on.
+    fn connect_again(&mut self, resume: bool) {
+        if let Some(api) = &self.api {
+            api.reconnect();
+        }
+        if self.engine_launching {
+            self.abandon_engine_start();
+            self.engine_lost(resume);
+        } else if self.engine.is_some() {
+            self.engine_lost(resume);
+        }
+        self.try_now();
+    }
+
+    /// What waits to be tried again is tried now.
+    fn try_now(&mut self) {
+        let now = Instant::now();
+        // (A short wait again if it fails, without announcing that anew.)
+        if self.engine.is_none() && !self.engine_launching && self.engine_retry.is_some() {
+            self.engine_retry = Some((now, 1));
+        }
+        if self.resume_retry.is_some() && !self.resuming {
+            self.resume_retry = Some((now, 0));
+        }
+        self.player_polling = false;
+        self.next_poll = now;
+        self.next_queue_poll = now;
+        self.next_devices_poll = now;
+        self.next_me_poll = now;
+        self.saved_backoff = None;
+        // Pages that couldn't be read are read again, rather than after a while.
+        self.data.retain(|_, v| !matches!(v, Load::Failed(_)));
     }
 
     /// How long to sleep (desktop `tick`'s repaint scheduling, without frames to draw).
@@ -1036,7 +1170,9 @@ impl MobileApp {
     }
 
     fn target_device(&self) -> Option<String> {
-        self.pb.device.as_ref().map(|d| s(d, "id").to_string()).filter(|d| !d.is_empty()).or_else(|| self.engine_device().map(str::to_string))
+        let active = self.pb.device.as_ref().map(|d| s(d, "id").to_string()).filter(|d| !d.is_empty()).or_else(|| self.engine_device().map(str::to_string));
+        // (An account that plays elsewhere: its other device, active or not.)
+        active.or_else(|| self.other_device().filter(|_| self.elsewhere).map(|(id, _)| id))
     }
 
     pub fn device_param(&self, first: bool) -> String {
@@ -1057,6 +1193,37 @@ impl MobileApp {
         (self.is_local() && self.pb.is_playing) || self.dj_voice.is_some()
     }
 
+    /// What the bar shows belongs on this iPhone: it plays here, or did until its
+    /// player was lost and is being replaced. (The lock screen's controls and the audio
+    /// session follow this. Gone for those seconds, iOS took the controls away and
+    /// Glass for an app that had stopped playing.)
+    pub fn on_this_iphone(&self) -> bool {
+        if self.engine.is_some() || self.pb.device.is_some() || self.elsewhere { self.is_local() } else { self.was_here && self.pb.item.is_some() }
+    }
+
+    fn note_where(&mut self) {
+        if self.engine.is_some() || self.pb.device.is_some() || self.elsewhere {
+            self.was_here = self.is_local();
+        }
+    }
+
+    /// Something is to play here and doesn't sound yet: the player is being replaced, or
+    /// a song is loading. With nothing sounding, iOS suspends an app in the background
+    /// within seconds unless it asks for time.
+    pub fn waiting_to_sound(&self) -> bool {
+        if self.local_file_active() || self.dj_voice.is_some() {
+            return false;
+        }
+        if self.engine.is_none() { self.play_waits() } else { self.is_local() && self.pb.is_playing && !self.sounding }
+    }
+
+    /// A Play waits for something to play on. (One that has waited too long for the
+    /// Spotify app is kept for the notice's "Open Spotify", but never starts by itself:
+    /// see `other_device_showed_up`.)
+    fn play_waits(&self) -> bool {
+        self.pending_play.as_ref().is_some_and(|p| !(self.elsewhere && p.until.passed()))
+    }
+
     pub(crate) fn stop_local(&mut self) {
         if let Some(l) = self.local.as_mut() {
             l.stop();
@@ -1068,7 +1235,7 @@ impl MobileApp {
     }
 
     pub(crate) fn engine_starting(&self) -> bool {
-        self.engine.is_none() && self.auth_state == AuthState::SignedIn && !self.engine_status.starts_with(ENGINE_FAILED)
+        self.engine.is_none() && self.auth_state == AuthState::SignedIn && !self.elsewhere && !self.engine_status.starts_with(ENGINE_FAILED)
     }
 
     /// Desktop `start_play`.
@@ -1077,12 +1244,47 @@ impl MobileApp {
             self.needs_premium(p.quiet);
             return;
         }
+        // A Spotify playlist's local song (spotify:local:…) is one of this device's own
+        // files when Glass found it: play it with Glass's local player instead of sending
+        // a local URI to the Spotify engine (which has no such file and would skip on).
+        let local_target = p.body["offset"]["uri"].as_str().map(str::to_string).or_else(|| {
+            let i = p.body["offset"]["position"].as_u64().unwrap_or(0) as usize;
+            p.body["uris"].as_array()?.get(i)?.as_str().map(str::to_string)
+        });
+        if let Some(target) = local_target
+            && target.starts_with("spotify:local:")
+        {
+            match self.local_link(&target) {
+                Some(Some(t)) => {
+                    self.play_local_list(vec![t], 0);
+                    return;
+                }
+                Some(None) => {
+                    self.pb.is_playing = false;
+                    self.toast("This local song isn't on this device");
+                    return;
+                }
+                None => {
+                    // The local folders haven't been scanned yet: remember the play and scan.
+                    self.pending_local = Some(Action::PlayUris { uris: vec![target.clone()], index: 0 });
+                    self.scan_local();
+                    return;
+                }
+            }
+        }
         self.dj_cancel();
         self.stop_local();
         self.replaced_dead_engine(false);
         self.pb.is_playing = true;
         if !p.quiet && self.settings.now_playing_on_play {
             self.outbox.push(CoreEvent::ShowNowPlaying);
+        }
+        // Spotify plays this account's songs only on its other devices.
+        // (With the watch that an awake device answers to: see `recover::Sent`.)
+        if self.elsewhere && !self.demo {
+            self.asleep_device = None;
+            self.play_elsewhere(p);
+            return;
         }
         // Nothing is playing anywhere and this iPhone's engine isn't up (still
         // connecting, or it failed and waits to try again): play here once it is, and
@@ -1101,6 +1303,7 @@ impl MobileApp {
 
     fn play_now(&mut self, body: Value, shuffle: Option<bool>) {
         let mode = self.play_mode(&body, shuffle);
+        self.pb.list = recover::songs(&body);
         if self.is_local()
             && let Some(e) = self.engine.as_ref()
         {
@@ -1117,9 +1320,7 @@ impl MobileApp {
             self.load_watch = Some(recover::Asked::new(&body, shuffle));
             self.local_touched = Some(Instant::now());
             self.pb.shuffle = mode.shuffle;
-            if let Some(c) = body["context_uri"].as_str() {
-                self.pb.context_uri = c.to_string();
-            }
+            self.pb.context_uri = s(&body, "context_uri").to_string();
             let index = body["offset"]["position"].as_u64().unwrap_or(0) as usize;
             let target = body["offset"]["uri"].as_str().or_else(|| body["uris"].get(index).and_then(Value::as_str)).unwrap_or("").to_string();
             if !target.is_empty()
@@ -1399,7 +1600,22 @@ impl MobileApp {
                     self.call_off_resume();
                 }
             }
-            Action::TogglePlay => self.toggle_play(),
+            // The Spotify app is being opened for the song that waits for it: however long
+            // that has waited, it's wanted now.
+            Action::OpeningSpotify => {
+                if self.elsewhere
+                    && let Some(p) = self.pending_play.as_mut()
+                {
+                    log::info!("opening Spotify for the song that waits");
+                    p.until = recover::Deadline::within(recover::OTHER_DEVICE_WITHIN);
+                    self.asleep_device = None;
+                    self.next_devices_poll = Instant::now();
+                }
+            }
+            Action::TogglePlay => {
+                log::info!("{} asked for", if self.is_playing_anything() { "pause" } else { "play" });
+                self.toggle_play()
+            }
             Action::Next => {
                 self.dj_cancel();
                 if self.local_file_active() {
@@ -1514,6 +1730,19 @@ impl MobileApp {
                 );
             }
             Action::Queue(uris) => {
+                // Playing on this iPhone: the queue lives in the Rustify player.
+                if self.is_local()
+                    && let Some(e) = self.engine.as_ref()
+                {
+                    e.queue_uris(&uris, false);
+                    let toast = match uris.len() {
+                        1 => "Added to queue".to_string(),
+                        n if n > 1 => format!("Added {n} songs to the queue"),
+                        _ => "Added to queue".to_string(),
+                    };
+                    self.toast(toast);
+                    return;
+                }
                 let dev = self.device_param(false);
                 let Some(api) = self.api.clone() else {
                     if self.demo {
@@ -1525,6 +1754,25 @@ impl MobileApp {
                 self.rt.spawn(async move { tx.send(queue_uris(&api, &dev, &uris).await) });
             }
             Action::QueueCollection(uri) => {
+                if self.is_local()
+                    && let Some(e) = self.engine.as_ref()
+                {
+                    let (ctl, Some(api)) = (e.spirc.clone(), self.api.clone()) else { return };
+                    let tx = self.tx.clone();
+                    self.rt.spawn(async move {
+                        let msg = match collection_items(&api, &uri).await {
+                            Ok(uris) if uris.is_empty() => Msg::Done { toast: Some("There's nothing in it to add".into()), invalidate: vec![], refresh_player: false, navigate: None },
+                            Ok(uris) => {
+                                let n = uris.len();
+                                ctl.queue_uris(&uris, false);
+                                Msg::Done { toast: Some(if n == 1 { "Added to queue".into() } else { format!("Added {n} songs to the queue") }), invalidate: vec![], refresh_player: false, navigate: None }
+                            }
+                            Err(e) => Msg::Failed(e.to_string()),
+                        };
+                        tx.send(msg);
+                    });
+                    return;
+                }
                 let dev = self.device_param(false);
                 let Some(api) = self.api.clone() else { return };
                 let tx = self.tx.clone();
@@ -1545,6 +1793,25 @@ impl MobileApp {
             }
             Action::Transfer(id) => {
                 self.stop_local();
+                // The device to play on from here on, and for the Play that waited for one.
+                if self.elsewhere {
+                    self.chosen_device = Some(id.clone());
+                    self.elsewhere_on = Some(id.clone());
+                    self.asleep_device = None;
+                    // (A speaker picked today isn't where tomorrow's first song should start.)
+                    let kinds = self.here().kinds;
+                    let like_this = self.devices.as_ref().is_some_and(|d| model::arr(d, "devices").iter().any(|d| s(d, "id") == id && kinds.contains(&s(d, "type"))));
+                    let keep = if like_this { id.clone() } else { String::new() };
+                    if self.settings.elsewhere_device != keep {
+                        self.settings.elsewhere_device = keep;
+                        self.mark_settings_dirty();
+                    }
+                    // (Unless it has waited too long to be what's wanted still.)
+                    if let Some(p) = self.pending_play.take().filter(|p| !p.until.passed()) {
+                        self.play_elsewhere(p);
+                        return;
+                    }
+                }
                 self.mutate(Method::PUT, "/me/player".into(), Some(json!({ "device_ids": [id], "play": self.pb.is_playing })), None, None, vec![], true);
                 self.next_devices_poll = Instant::now() + Duration::from_millis(600);
                 self.poll_soon();
@@ -1672,12 +1939,15 @@ impl MobileApp {
             }
             Action::Invalidate(k) => self.invalidate(&k),
             Action::RestartEngine => {
+                self.note_where();
                 self.engine = None;
+                self.sounding = false;
                 self.engine_retry = None;
-                self.engine_launching = false;
+                self.abandon_engine_start();
                 self.start_engine();
             }
             Action::RescanLocal => {
+                #[cfg(not(glass_mobile))]
                 librespot_playback::local_file::set_directories(self.settings.local_dirs.clone());
                 self.local_links.clear();
                 if self.settings.local_dirs.is_empty() {
@@ -1964,13 +2234,22 @@ impl MobileApp {
         if self.demo {
             return;
         }
+        // An account that plays elsewhere: the device that's to carry on may be asleep,
+        // and is then asked again with the whole Play once it's awake.
+        self.sent_elsewhere = None;
+        if !playing && self.elsewhere {
+            // (This Play takes the place of one that waited for a device.)
+            self.pending_play = None;
+            if let Some(d) = self.pb.device.as_ref().map(|d| s(d, "id").to_string()).filter(|d| !d.is_empty())
+                && let Some(body) = self.resume_body()
+            {
+                self.sent_elsewhere = Some(recover::Sent::new(&d, &body, Some(self.pb.shuffle)));
+            }
+        }
         if !playing
             && self.pb.device.is_none()
-            && let Some(item) = self.pb.item.clone()
+            && let Some(body) = self.resume_body()
         {
-            let uri = s(&item, "uri").to_string();
-            let mut body = if self.pb.context_uri.is_empty() { json!({ "uris": [uri] }) } else { json!({ "context_uri": self.pb.context_uri, "offset": { "uri": uri } }) };
-            body["position_ms"] = json!(self.pb.position());
             self.play_body(body);
             return;
         }
@@ -2011,7 +2290,28 @@ impl MobileApp {
         self.engine_uri.clear();
         self.dj_voice = None;
         self.engine_retry = None;
-        self.engine_launching = false;
+        self.abandon_engine_start();
+        self.sounding = false;
+        self.was_here = false;
+        // (What Spotify refused one account says nothing about the next.)
+        self.keys = Default::default();
+        self.elsewhere = false;
+        self.chosen_device = None;
+        if !self.settings.elsewhere_device.is_empty() {
+            self.settings.elsewhere_device.clear();
+            self.mark_settings_dirty();
+        }
+        self.asleep_device = None;
+        self.sent_elsewhere = None;
+        self.elsewhere_on = None;
+        self.notice_owed = false;
+        #[cfg(not(glass_mobile))]
+        librespot_playback::player::forget_keys();
+        #[cfg(glass_mobile)]
+        {
+            crate::engine::forget_keys();
+            rustify_core::spclient::reset_format_access();
+        }
         self.engine_status = "Not started".into();
         self.auth_state = AuthState::SignedOut;
         self.outbox.push(CoreEvent::SignedOut);
@@ -2197,8 +2497,9 @@ impl MobileApp {
 
     // ------------------------------------------------------------ auth/engine
 
-    fn resume_session(&self) {
+    fn resume_session(&mut self) {
         let (tx, id) = (self.tx.clone(), self.settings.client_id.clone());
+        self.resuming = true;
         self.rt.spawn(async move {
             let r = Auth::resume(&id).await.map(Arc::new).map_err(|e| format!("{e:#}"));
             tx.send(Msg::SignedIn(0, r));
@@ -2282,6 +2583,7 @@ impl MobileApp {
     /// `resume`, what was playing here carries on where it was once it's up.
     pub(crate) fn engine_lost(&mut self, resume: bool) {
         let playing_here = self.is_local() && self.pb.is_playing && self.engine.is_some();
+        self.note_where();
         let body = if resume && playing_here { self.resume_body() } else { None };
         self.engine_status = "Reconnecting…".into();
         // Not a device any more: a Play meanwhile waits for the engine (and resumes).
@@ -2291,8 +2593,9 @@ impl MobileApp {
         // (Only one engine is started at a time: when this one was already gone, its
         // replacement is on its way.)
         if self.engine.take().is_some() {
-            self.engine_launching = false;
+            self.abandon_engine_start();
         }
+        self.sounding = false;
         self.engine_uri.clear();
         self.upcoming = None;
         self.load_watch = None;
@@ -2310,7 +2613,8 @@ impl MobileApp {
     /// Whatever waits to carry on here once reconnected is let go (a Pause, or the
     /// headphones it was playing through are gone). True when something did.
     fn call_off_resume(&mut self) -> bool {
-        if self.engine.is_some() || !self.pending_play.as_ref().is_some_and(|p| p.resume) {
+        // (Or waits for another device to play on: see `play_elsewhere`.)
+        if self.engine.is_some() || !self.pending_play.as_ref().is_some_and(|p| p.resume || self.elsewhere) {
             return false;
         }
         self.pending_play = None;
@@ -2323,7 +2627,7 @@ impl MobileApp {
     /// Plays the song that's on from where it is, in its context (what a reconnect, or
     /// Clear queue, starts again).
     pub(crate) fn resume_body(&self) -> Option<Value> {
-        recover::resume_body(&self.pb.context_uri, self.pb.uri(), self.pb.position())
+        recover::resume_body(&self.pb.context_uri, &self.pb.list, self.pb.uri(), self.pb.position())
     }
 
     /// A Play here that the engine never answered (see `recover::ANSWER_WITHIN`).
@@ -2345,7 +2649,7 @@ impl MobileApp {
         match body.filter(|_| again) {
             Some(body) => {
                 log::warn!("playback failed; reconnecting and trying again");
-                let mut p = PendingPlay::resume(body, self.pb.shuffle);
+                let mut p = PendingPlay::resume(recover::simpler(body, &self.play_failures), self.pb.shuffle);
                 p.shuffle = shuffle.or(p.shuffle);
                 self.pending_play = Some(p);
                 self.pb.is_playing = true;
@@ -2357,6 +2661,164 @@ impl MobileApp {
                 self.pb.is_playing = false;
                 self.toast("Couldn't play that just now. Check your connection, then tap play.");
             }
+        }
+    }
+
+    /// Spotify refused the key for a song that was to play here (the song is `uri`, at
+    /// `position_ms`), which says nothing about the song. A passing refusal leaves it
+    /// paused and says so: a new engine is ready for the next Play, and nothing asks
+    /// again by itself (that's what keeps Spotify refusing). An account Spotify gives
+    /// no keys at all plays on its other devices from here on (see `recover::Keys`).
+    pub(crate) fn key_refused(&mut self, uri: &str, position_ms: u32, granted: bool) {
+        let body = recover::resume_body(&self.pb.context_uri, &self.pb.list, uri, position_ms as u64);
+        // (An account whose songs have played here isn't written off for one refusal
+        // right after the app started.)
+        let me = self.user_id();
+        let granted = granted || (!me.is_empty() && self.settings.had_keys == me);
+        match self.keys.refused(granted) {
+            recover::Refusal::ForNow => {
+                self.engine_lost(false);
+                self.pending_play = None;
+                self.pb.progress_ms = u64::from(position_ms);
+                self.pb.progress_at = Some(Instant::now());
+                self.pb.is_playing = false;
+                self.toast("Spotify isn't letting this iPhone play right now. Give it a minute, then tap play.");
+            }
+            recover::Refusal::Account => {
+                log::warn!("Spotify gives this account no keys: its songs play on other devices from here on");
+                self.elsewhere = true;
+                if !self.settings.had_keys.is_empty() {
+                    self.settings.had_keys.clear();
+                    self.mark_settings_dirty();
+                }
+                if self.is_local() {
+                    self.pb.device = None;
+                }
+                self.engine = None;
+                self.abandon_engine_start();
+                self.sounding = false;
+                self.engine_retry = None;
+                self.engine_uri.clear();
+                self.upcoming = None;
+                self.load_watch = None;
+                self.engine_status = NO_KEYS.into();
+                self.pb.progress_ms = u64::from(position_ms);
+                self.pb.progress_at = Some(Instant::now());
+                match body {
+                    Some(body) => self.play_elsewhere(PendingPlay::asked(body, Some(self.pb.shuffle), true)),
+                    None => self.pb.is_playing = false,
+                }
+            }
+        }
+    }
+
+    /// Another of the account's devices to play on (see `elsewhere`): its id and name.
+    /// What's active already (a speaker picked in Spotify, say) is where a Play goes.
+    fn other_device(&self) -> Option<(String, String)> {
+        let (own, asleep) = (self.own_device.as_deref(), self.asleep_device.as_deref());
+        // (Not another player like Glass: this account can't play there either.)
+        let active = self
+            .pb
+            .device
+            .as_ref()
+            .filter(|d| !recover::like_glass(d))
+            .map(|d| (s(d, "id").to_string(), s(d, "name").to_string()))
+            .filter(|(id, _)| !id.is_empty() && Some(id.as_str()) != own && Some(id.as_str()) != asleep);
+        active.or_else(|| recover::other_device(self.devices.as_ref()?, own, self.chosen_device.as_deref(), asleep, &self.here()))
+    }
+
+    /// What this device is, for telling which of the account's devices is the Spotify
+    /// app next to Glass.
+    fn here(&self) -> recover::Here<'_> {
+        recover::Here { kinds: &["Smartphone", "Tablet"], name: None, lone: true }
+    }
+
+    /// Plays `p` on another of the account's devices, which Glass then controls like
+    /// any device picked in Devices. With none around it waits for one (the Spotify
+    /// app, once it's opened), and Swift offers to open it.
+    fn play_elsewhere(&mut self, p: PendingPlay) {
+        self.sent_elsewhere = None;
+        let Some((id, name)) = self.other_device() else {
+            self.pb.is_playing = false;
+            self.pending_play = Some(PendingPlay { until: recover::Deadline::within(recover::OTHER_DEVICE_WITHIN), ..p });
+            self.next_devices_poll = Instant::now();
+            // Said once the list of devices is a current one: the Spotify app may
+            // well be there, in a list that hasn't been asked for yet.
+            if self.devices.is_some() && self.devices_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+                self.say_plays_elsewhere(None);
+            } else {
+                self.notice_owed = true;
+            }
+            return;
+        };
+        let Some(api) = self.api.clone() else { return };
+        log::info!("playing on {name}: Spotify gives this account no keys");
+        self.notice_owed = false;
+        if self.elsewhere_on.as_deref() != Some(&id) {
+            self.say_plays_elsewhere(Some(name));
+            self.elsewhere_on = Some(id.clone());
+        }
+        self.pending_play = None;
+        self.play_hint = None;
+        self.pb.is_playing = true;
+        self.sent_elsewhere = Some(recover::Sent::new(&id, &p.body, p.shuffle));
+        let (tx, body, shuffle) = (self.tx.clone(), p.body, p.shuffle);
+        self.rt.spawn(async move {
+            let path = format!("/me/player/play?device_id={}", enc(&id));
+            tx.send(match api.send(Method::PUT, &path, Some(body.clone())).await {
+                Ok(_) => Msg::Done { toast: None, invalidate: vec![], refresh_player: true, navigate: None },
+                Err(e) => Msg::ElsewhereFailed { device: id, body, shuffle, why: e.to_string() },
+            });
+        });
+        self.poll_soon();
+    }
+
+    /// Why the sound comes from somewhere else (`device`), or that there's nowhere for
+    /// it to come from yet: in full the first time for an account and whenever the
+    /// Spotify app has to be opened, in a line after that.
+    fn say_plays_elsewhere(&mut self, device: Option<String>) {
+        let me = self.user_id();
+        let told = self.settings.told_no_keys == me && !me.is_empty();
+        if !told {
+            self.settings.told_no_keys = me;
+            self.mark_settings_dirty();
+        }
+        match device {
+            Some(name) if told => self.toast(format!("Playing on {name}")),
+            device => self.outbox.push(CoreEvent::PlaysElsewhere { device, first: !told }),
+        }
+    }
+
+    /// The other device is listed but didn't take the Play, or took it and didn't
+    /// start (`recover::Sent`): on a phone, the Spotify app that iOS has put to sleep.
+    /// The Play waits for it to be opened.
+    fn elsewhere_failed(&mut self, device: String, body: Value, shuffle: Option<bool>, why: String) {
+        log::warn!("the other device didn't take the Play: {why}");
+        if !self.elsewhere {
+            return;
+        }
+        self.pb.progress_ms = self.pb.position();
+        self.pb.progress_at = Some(Instant::now());
+        self.asleep_device = Some(device);
+        self.play_elsewhere(PendingPlay::asked(body, shuffle, true));
+    }
+
+    /// Spotify's list of devices changed: a Play that waited for one to play on goes
+    /// to it. After a while it doesn't any more (Spotify opened for something else must
+    /// not start it), but it's kept: the notice that offers to open Spotify may still be
+    /// up, and opening it there asks for the song again (`Action::OpeningSpotify`).
+    fn other_device_showed_up(&mut self) {
+        let owed = std::mem::take(&mut self.notice_owed);
+        if !self.elsewhere || !self.play_waits() {
+            return;
+        }
+        if self.other_device().is_some()
+            && let Some(p) = self.pending_play.take()
+        {
+            self.play_elsewhere(p);
+        } else if owed {
+            // Still none, in a list that's current: now it's said.
+            self.say_plays_elsewhere(None);
         }
     }
 
@@ -2415,49 +2877,101 @@ impl MobileApp {
             self.engine_status = NEEDS_PREMIUM.into();
             return;
         }
+        if self.elsewhere {
+            self.engine_status = NO_KEYS.into();
+            return;
+        }
         if self.engine_launching {
             return;
         }
         self.engine_launching = true;
+        self.engine_gen += 1;
+        let start = self.engine_gen;
         self.engine_status = "Connecting…".into();
         let settings = self.settings.clone();
         let dsp = self.dsp.clone();
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let ev_tx = tx.clone();
-            let r = crate::engine::started_in_time(async {
-                let token = api.auth().bearer().await?;
-                Engine::start(&settings, token, dsp, move |e| ev_tx.send(Msg::Engine(e))).await
-            })
+        let auth = api.auth().clone();
+        let username = Some(self.user_id()).filter(|u| !u.is_empty());
+        let task = self.rt.spawn(async move {
+            let r = crate::engine::started_in_time(auth.connect(|token| {
+                let (ev_tx, auth, settings, dsp, username) = (tx.clone(), auth.clone(), settings.clone(), dsp.clone(), username.clone());
+                Engine::start_with_auth(settings.clone(), token, Some(auth), username, dsp, move |e| ev_tx.send(Msg::Engine(e)))
+            }))
             .await;
-            tx.send(Msg::EngineReady(r.map_err(|e| e.to_string())));
+            tx.send(Msg::EngineReady(start, r.map_err(|e| e.to_string())));
         });
+        self.engine_start = Some(task.abort_handle());
+    }
+
+    /// A start that's under way is given up: nothing it answers counts any more.
+    fn abandon_engine_start(&mut self) {
+        if let Some(t) = self.engine_start.take() {
+            t.abort();
+        }
+        self.engine_gen += 1;
+        self.engine_launching = false;
+    }
+
+    /// The network came back, or changed: connections made on the one before are dead or
+    /// about to be, silently. A song that's playing here is left alone (it's mostly on
+    /// this iPhone already, and its player starts over by itself if it has to); with
+    /// nothing playing, the player is ready again before the next Play.
+    fn network_changed(&mut self) {
+        if self.demo {
+            return;
+        }
+        log::info!("the network changed");
+        if self.playing_here() && self.engine.is_some() {
+            if let Some(api) = &self.api {
+                api.reconnect();
+            }
+            self.try_now();
+        } else {
+            self.connect_again(true);
+        }
     }
 
     // ------------------------------------------------------------ per-tick logic
 
-    /// Desktop `tick`, minus drawing.
-    pub fn tick(&mut self) {
-        self.ai_preview_tick();
-        if self.load_watch.as_ref().is_some_and(recover::Asked::overdue) {
-            self.play_unanswered();
-        }
+    /// Starts what was to be tried again by now: the player, or signing in.
+    fn retry_due(&mut self) {
+        let now = Instant::now();
+        // (Marked far off until this try answers.)
+        let later = now + Duration::from_secs(3600);
         if self.auth_state == AuthState::SignedIn {
-            self.poll();
             if let Some((at, n)) = self.engine_retry
                 && self.engine.is_none()
-                && Instant::now() >= at
+                && now >= at
             {
-                self.engine_retry = Some((Instant::now() + Duration::from_secs(3600), n));
+                self.engine_retry = Some((later, n));
                 self.start_engine();
             }
         } else if let Some((at, n)) = self.resume_retry
             && self.signin_gen == 0
-            && Instant::now() >= at
+            && now >= at
         {
-            self.resume_retry = Some((Instant::now() + Duration::from_secs(3600), n));
+            self.resume_retry = Some((later, n));
             self.resume_session();
         }
+    }
+
+    /// Desktop `tick`, minus drawing.
+    pub fn tick(&mut self) {
+        self.note_where();
+        self.ai_preview_tick();
+        if self.load_watch.as_ref().is_some_and(recover::Asked::overdue) {
+            self.play_unanswered();
+        }
+        if self.sent_elsewhere.as_ref().is_some_and(recover::Sent::overdue)
+            && let Some(sent) = self.sent_elsewhere.take()
+        {
+            self.elsewhere_failed(sent.device, sent.body, sent.shuffle, "it didn't start playing".into());
+        }
+        if self.auth_state == AuthState::SignedIn {
+            self.poll();
+        }
+        self.retry_due();
         if let Some(l) = self.local.as_mut() {
             l.tick();
         }
@@ -2565,8 +3079,17 @@ impl MobileApp {
             self.next_devices_poll = now;
         }
         self.devices_shown = want_devices;
+        // (A Play is waiting for a device to play on: the Spotify app, just opened.)
+        let waiting = self.elsewhere && self.play_waits();
         if now >= self.next_devices_poll {
-            self.next_devices_poll = now + Duration::from_secs(if want_devices { 5 } else { 60 });
+            let every = if waiting {
+                2
+            } else if want_devices {
+                5
+            } else {
+                60
+            };
+            self.next_devices_poll = now + Duration::from_secs(every);
             let tx = self.tx.clone();
             self.rt.spawn(async move {
                 if let Ok(v) = api.get("/me/player/devices").await {
@@ -2581,7 +3104,7 @@ impl MobileApp {
     pub fn handle(&mut self, msg: Msg) {
         if self.api.is_none()
             && !self.demo
-            && matches!(msg, Msg::Data { .. } | Msg::Player(_) | Msg::Queue(_) | Msg::Devices(_) | Msg::Saved(..) | Msg::SavedFailed(..) | Msg::EngineReady(_) | Msg::Engine(_))
+            && matches!(msg, Msg::Data { .. } | Msg::Player(_) | Msg::Queue(_) | Msg::Devices(_) | Msg::Saved(..) | Msg::SavedFailed(..) | Msg::EngineReady(..) | Msg::Engine(_))
         {
             return;
         }
@@ -2606,12 +3129,19 @@ impl MobileApp {
             Msg::Foreground(f) => {
                 // Back in front: catch up with what other devices did meanwhile.
                 if f && !self.foreground {
-                    self.next_poll = Instant::now();
-                    if self.panel_queue {
-                        self.next_queue_poll = Instant::now();
-                    }
-                    // Its connection may have died while iOS had Glass suspended.
+                    // Its connection may have died while Glass was in the background. (If
+                    // iOS had suspended it, `woke` has replaced it by now.)
                     self.replaced_dead_engine(false);
+                    // And whatever failed meanwhile isn't waited for: someone's looking.
+                    self.try_now();
+                    // Back from the Spotify app, which a Play is waiting for.
+                    if self.elsewhere && self.play_waits() {
+                        self.asleep_device = None;
+                        self.next_devices_poll = Instant::now();
+                    }
+                }
+                if f != self.foreground {
+                    log::info!("Glass is {}", if f { "in front" } else { "in the background" });
                 }
                 self.foreground = f;
             }
@@ -2627,6 +3157,7 @@ impl MobileApp {
             }
             Msg::RouteChanged { gone } => self.route_changed(gone),
             Msg::Interrupted { began, resume } => {
+                log::info!("audio session {}", if began { "interrupted" } else if resume { "back after an interruption" } else { "interruption over, not to resume" });
                 if began {
                     self.interrupted_playing = self.playing_here();
                     if self.interrupted_playing {
@@ -2662,6 +3193,7 @@ impl MobileApp {
             }
             Msg::SignedIn(g, _) if g != self.signin_gen => {}
             Msg::SignedIn(_, Ok(auth)) => {
+                self.resuming = false;
                 self.resume_retry = None;
                 self.auth_error = None;
                 let tx = self.tx.clone();
@@ -2679,7 +3211,11 @@ impl MobileApp {
             Msg::SignedIn(g, Err(e)) => {
                 let refused = ["no saved session", "invalid_grant", "invalid_client", "invalid_request", "unauthorized_client"].iter().any(|w| e.contains(w));
                 let tries = self.resume_retry.map_or(0, |(_, n)| n);
-                if g == 0 && !refused && tries < 8 {
+                self.resuming = false;
+                // The saved session is tried for as long as Glass runs: it's only the
+                // network that's away. (It used to be given up on after three minutes,
+                // and then nothing but restarting the app signed it in.)
+                if g == 0 && !refused {
                     let wait = [2, 5, 15, 30][(tries as usize).min(3)];
                     self.resume_retry = Some((Instant::now() + Duration::from_secs(wait), tries + 1));
                     self.auth_error = Some("Can't reach Spotify. Trying again…".into());
@@ -2781,18 +3317,29 @@ impl MobileApp {
                 }
                 self.saved_backoff = Some(Instant::now());
             }
-            Msg::Devices(v) => self.devices = Some(v),
+            Msg::Devices(v) => {
+                self.devices = Some(v);
+                self.devices_at = Some(Instant::now());
+                self.other_device_showed_up();
+            }
             Msg::Saved(pairs) => {
                 for (u, b) in pairs {
                     self.saved_pending.remove(&u);
                     self.set_saved(u, b);
                 }
             }
-            Msg::EngineReady(Ok(_)) if !self.is_premium() => {
+            // A start that was given up on.
+            Msg::EngineReady(g, _) if g != self.engine_gen => {}
+            Msg::EngineReady(_, Ok(_)) if !self.is_premium() => {
                 self.engine_launching = false;
                 self.engine_status = NEEDS_PREMIUM.into();
             }
-            Msg::EngineReady(Ok(engine)) => {
+            // (One that was on its way when Spotify refused the account its keys.)
+            Msg::EngineReady(_, Ok(_)) if self.elsewhere => {
+                self.engine_launching = false;
+                self.engine_status = NO_KEYS.into();
+            }
+            Msg::EngineReady(_, Ok(engine)) => {
                 log::info!("playback engine ready");
                 self.engine_launching = false;
                 self.engine_retry = None;
@@ -2802,6 +3349,7 @@ impl MobileApp {
                 self.downloads.run(engine.session.clone(), self.settings.streaming_quality, move || tx.send(Msg::Changed));
                 self.prune_cache(engine.session.cache().cloned());
                 let pending = self.pending_play.take();
+                self.own_device = Some(engine.device_id.clone());
                 self.engine = Some(engine);
                 self.devices = None;
                 self.next_devices_poll = Instant::now() + Duration::from_secs(1);
@@ -2818,7 +3366,8 @@ impl MobileApp {
                     None => {}
                 }
             }
-            Msg::EngineReady(Err(e)) => self.engine_start_failed(e),
+            Msg::EngineReady(_, Err(e)) => self.engine_start_failed(e),
+            Msg::NetworkChanged => self.network_changed(),
             Msg::Engine(ev) => self.handle_engine(ev),
             Msg::Done { toast, invalidate, refresh_player, navigate } => {
                 if let Some(t) = toast {
@@ -2834,6 +3383,7 @@ impl MobileApp {
                     self.navigate(r);
                 }
             }
+            Msg::ElsewhereFailed { device, body, shuffle, why } => self.elsewhere_failed(device, body, shuffle, why),
             Msg::Failed(e) => {
                 // Plain words, or nothing when the player state resyncs by itself.
                 if let Some(t) = crate::errors::plain(&e) {
@@ -2932,6 +3482,7 @@ impl MobileApp {
     /// carrying on through the speaker.
     fn route_changed(&mut self, gone: bool) {
         let pause = gone && self.playing_here();
+        log::info!("audio route changed{}{}", if gone { ": the output is gone" } else { "" }, if pause { ", pausing" } else { "" });
         crate::audio_out::changed(gone);
         if pause {
             self.apply(Action::Pause);
@@ -2946,12 +3497,26 @@ impl MobileApp {
 
     /// Desktop `apply_player_state`.
     fn apply_player_state(&mut self, v: Value) {
+        // The other device took the Play it was sent. Until it has (or it's given up
+        // on), what was asked for counts as playing.
+        if self.sent_elsewhere.as_ref().is_some_and(|sent| sent.started(&v)) {
+            self.sent_elsewhere = None;
+        }
+        let starting = self.sent_elsewhere.is_some();
         if v.is_null() || v.get("device").is_none() {
+            // Spotify knows of nothing playing, but a song sounds on this iPhone: it lost
+            // track of it (its connection for that dropped for a moment). Believing it
+            // showed the song as paused, and half a minute later iOS was told that
+            // Glass was done playing, which really stopped it.
+            if self.sounding && self.is_local() {
+                return;
+            }
             self.pb.progress_ms = self.pb.position();
             self.pb.progress_at = Some(Instant::now());
             self.pb.device = None;
-            // (What's about to carry on here, once reconnected, still counts as playing.)
-            if !(self.engine.is_none() && self.pending_play.as_ref().is_some_and(|p| p.resume)) {
+            // (What's about to play here, once connected or loaded, still counts as playing.)
+            let about_to = self.load_watch.is_some() || (self.engine.is_none() && self.play_waits());
+            if !about_to && !starting {
                 self.pb.is_playing = false;
             }
             return;
@@ -2964,7 +3529,7 @@ impl MobileApp {
             self.pb.item = item.map(Arc::new);
         }
         let fresh_local = self.is_local() && self.local_touched.is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
-        if !here && !fresh_local {
+        if !here && !fresh_local && !starting {
             self.pb.is_playing = model::b(&v, "is_playing");
             self.pb.progress_ms = model::u(&v, "progress_ms");
             self.pb.progress_at = Some(Instant::now());
@@ -2977,7 +3542,7 @@ impl MobileApp {
             }
         }
         if !stale {
-            self.pb.context_uri = v.get("context").map(|c| s(c, "uri").to_string()).unwrap_or_default();
+            self.pb.context_uri = v.get("context").map(|c| recover::context(s(c, "uri")).to_string()).unwrap_or_default();
         }
         self.pb.device = v.get("device").cloned();
         // Playing here, the volume is the iPhone's (the engine reports what another
@@ -3000,12 +3565,40 @@ impl MobileApp {
     /// Desktop `handle_engine`.
     fn handle_engine(&mut self, ev: EngineEvent) {
         // The engine answered the Play it was given.
-        if matches!(ev, EngineEvent::Loading { .. } | EngineEvent::Track(_) | EngineEvent::Playing { .. } | EngineEvent::Paused { .. } | EngineEvent::Unavailable | EngineEvent::Dj { .. }) {
+        if matches!(
+            ev,
+            EngineEvent::Loading { .. }
+                | EngineEvent::Track(_)
+                | EngineEvent::Playing { .. }
+                | EngineEvent::Paused { .. }
+                | EngineEvent::Unavailable
+                | EngineEvent::Refused { .. }
+                | EngineEvent::Dj { .. }
+        ) {
             self.load_watch = None;
+        }
+        match ev {
+            EngineEvent::Playing { .. } => self.sounding = true,
+            EngineEvent::Loading { .. }
+            | EngineEvent::Paused { .. }
+            | EngineEvent::Stopped
+            | EngineEvent::EndOfTrack
+            | EngineEvent::Unavailable
+            | EngineEvent::Failed { .. }
+            | EngineEvent::Refused { .. }
+            | EngineEvent::Output(_) => self.sounding = false,
+            _ => {}
         }
         match ev {
             EngineEvent::SessionLost => {
                 self.engine_lost(true);
+                return;
+            }
+            EngineEvent::Refused { uri, position_ms, granted } => {
+                if self.engine.is_some() {
+                    log::warn!("Spotify refused the key for {uri}");
+                    self.key_refused(&uri, position_ms, granted);
+                }
                 return;
             }
             // (Whether or not Spotify's state says so yet: the engine only fetches
@@ -3013,7 +3606,7 @@ impl MobileApp {
             EngineEvent::Failed { uri, position_ms } => {
                 if self.engine.is_some() {
                     log::warn!("couldn't fetch {uri} (at {position_ms} ms)");
-                    let body = recover::resume_body(&self.pb.context_uri, &uri, position_ms as u64);
+                    let body = recover::resume_body(&self.pb.context_uri, &self.pb.list, &uri, position_ms as u64);
                     self.playback_failed(body, None);
                 }
                 return;
@@ -3024,6 +3617,13 @@ impl MobileApp {
                 return;
             }
             EngineEvent::Upcoming(list) => {
+                let items = self.engine.as_ref().map(|e| e.upcoming_items()).unwrap_or_default();
+                for item in items {
+                    let uri = s(&item, "uri").to_string();
+                    if !uri.is_empty() {
+                        self.queue_meta.insert(uri, item);
+                    }
+                }
                 self.upcoming = Some(list);
                 return;
             }
@@ -3061,12 +3661,23 @@ impl MobileApp {
             }
             EngineEvent::Track(item) => {
                 self.engine_uri = s(&item, "uri").to_string();
+                if !self.engine_uri.is_empty() {
+                    self.queue_meta.insert(self.engine_uri.clone(), item.clone());
+                }
                 if self.engine_uri != self.pb.uri() {
                     self.show_track(item);
                 }
                 self.next_poll = self.next_poll.min(Instant::now() + Duration::from_millis(1500));
             }
             EngineEvent::Playing { uri, position_ms } => {
+                if !uri.starts_with("spotify:local:") {
+                    self.keys.played();
+                    let me = self.user_id();
+                    if !me.is_empty() && self.settings.had_keys != me {
+                        self.settings.had_keys = me;
+                        self.mark_settings_dirty();
+                    }
+                }
                 self.pb.is_playing = true;
                 self.pb.progress_ms = position_ms as u64;
                 self.pb.progress_at = Some(Instant::now());
@@ -3090,7 +3701,13 @@ impl MobileApp {
                 self.pb.is_playing = false;
                 self.poll_soon();
             }
-            EngineEvent::Unavailable | EngineEvent::SessionLost | EngineEvent::Failed { .. } | EngineEvent::Output(_) | EngineEvent::Dj { .. } | EngineEvent::Upcoming(_) => {}
+            EngineEvent::Unavailable
+            | EngineEvent::SessionLost
+            | EngineEvent::Failed { .. }
+            | EngineEvent::Refused { .. }
+            | EngineEvent::Output(_)
+            | EngineEvent::Dj { .. }
+            | EngineEvent::Upcoming(_) => {}
             EngineEvent::Volume(v) => {
                 if !self.pb.volume_dragging {
                     self.pb.volume = v as f32 / u16::MAX as f32;
@@ -3264,5 +3881,182 @@ mod queue_tests {
         assert!(move_upcoming(&mut l, "d", 0, 2), "found by URI when the index is stale");
         assert_eq!(l[2].0, "d");
         assert!(!move_upcoming(&mut l, "zzz", 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    struct Quiet;
+    impl CoreListener for Quiet {
+        fn on_event(&self, _: CoreEvent) {}
+    }
+
+    /// The core as signed in with the demo's data, on a runtime that runs nothing (so
+    /// nothing goes out to the network).
+    fn app() -> (MobileApp, tokio::runtime::Runtime, Receiver<Msg>) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = MobileApp::new(rt.handle().clone(), Tx(tx), Arc::new(Quiet), true);
+        app.demo = false;
+        app.auth_state = AuthState::SignedIn;
+        let token =
+            librespot_oauth::OAuthToken { access_token: "a".into(), refresh_token: "r".into(), expires_at: Instant::now() + Duration::from_secs(3600), token_type: "Bearer".into(), scopes: vec![] };
+        app.api = Some(Api::new(Arc::new(Auth::from_token("id", token).unwrap()), "", NetLog::default()));
+        app.pb.device = None;
+        (app, rt, rx)
+    }
+
+    fn gap(awake: u64, asleep: u64) -> recover::Gap {
+        recover::Gap { awake: Duration::from_secs(awake), asleep: Duration::from_secs(asleep) }
+    }
+
+    #[test]
+    fn opened_after_a_night_everything_is_tried_at_once() {
+        let (mut app, _rt, _rx) = app();
+        // The night before: no player (it couldn't start), pages that couldn't be read,
+        // and a request that iOS stopped halfway.
+        for _ in 0..6 {
+            app.engine_start_failed("Login failed with reason: Bad credentials".into());
+        }
+        let (at, tries) = app.engine_retry.unwrap();
+        assert!(at > Instant::now() + Duration::from_secs(60) && tries == 6, "waiting two minutes for the next try");
+        app.data.insert("/me/albums?limit=50".into(), Load::Failed("offline".into()));
+        app.player_polling = true;
+
+        app.woke(gap(20, 8 * 3600));
+        assert!(app.engine_retry.unwrap().0 <= Instant::now(), "the player's next try is now");
+        assert!(!app.data.contains_key("/me/albums?limit=50"), "the page is read again");
+        assert!(!app.player_polling && app.next_poll <= Instant::now());
+        app.retry_due();
+        assert!(app.engine_launching, "and a player is starting");
+    }
+
+    #[test]
+    fn a_song_waits_for_spotify_until_the_notice_is_answered() {
+        let phone = || json!({ "devices": [{ "id": "phone", "name": "iPhone", "type": "Smartphone", "brand": "Apple" }] });
+        let (mut app, _rt, _rx) = app();
+        app.elsewhere = true;
+        app.devices = Some(json!({ "devices": [] }));
+        app.devices_at = Some(Instant::now());
+        app.start_play(PendingPlay::asked(json!({ "uris": ["spotify:track:a"] }), None, false));
+        assert!(app.play_waits() && app.waiting_to_sound(), "nowhere to play yet");
+        // Nobody answers the notice for a long time. Spotify opened by itself then (for
+        // something else) doesn't start the song, and nothing is waited for...
+        app.pending_play.as_mut().unwrap().until = recover::Deadline::within(Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(5));
+        app.handle(Msg::Devices(phone()));
+        assert!(!app.pb.is_playing && !app.waiting_to_sound());
+        // ...but "Open Spotify" on the notice still plays it.
+        app.devices = Some(json!({ "devices": [] }));
+        app.apply(Action::OpeningSpotify);
+        assert!(app.play_waits() && app.next_devices_poll <= Instant::now());
+        app.handle(Msg::Devices(phone()));
+        assert!(app.pb.is_playing && app.pending_play.is_none() && app.sent_elsewhere.is_some(), "it starts on the Spotify app");
+    }
+
+    #[test]
+    fn not_now_lets_the_waiting_song_go() {
+        let (mut app, _rt, _rx) = app();
+        app.elsewhere = true;
+        app.devices = Some(json!({ "devices": [] }));
+        app.devices_at = Some(Instant::now());
+        app.start_play(PendingPlay::asked(json!({ "uris": ["spotify:track:a"] }), None, false));
+        app.apply(Action::Pause);
+        assert!(app.pending_play.is_none());
+        app.apply(Action::OpeningSpotify);
+        assert!(app.pending_play.is_none() && !app.pb.is_playing);
+    }
+
+    #[test]
+    fn only_the_first_time_is_the_account_told_why() {
+        let (mut app, _rt, _rx) = app();
+        app.elsewhere = true;
+        app.settings.told_no_keys.clear();
+        assert!(!app.user_id().is_empty());
+        let firsts = |app: &mut MobileApp| {
+            app.outbox.clear();
+            app.say_plays_elsewhere(None);
+            app.outbox.iter().filter_map(|e| if let CoreEvent::PlaysElsewhere { device: None, first } = e { Some(*first) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(firsts(&mut app), [true]);
+        assert_eq!(firsts(&mut app), [false], "Swift opens Spotify without asking again");
+    }
+
+    #[test]
+    fn a_start_cut_off_by_a_suspension_is_replaced() {
+        let (mut app, _rt, _rx) = app();
+        app.start_engine();
+        let before = app.engine_gen;
+        app.pending_play = Some(PendingPlay::asked(json!({ "uris": ["spotify:track:a"] }), None, false));
+        app.woke(gap(0, 600));
+        assert!(app.engine_launching && app.engine_gen > before, "a new start");
+        assert!(app.pending_play.is_some(), "what was to play still is");
+        // The old one's answer, whatever it is, changes nothing.
+        app.handle(Msg::EngineReady(before, Err("timed out".into())));
+        assert!(app.engine_launching && app.engine_retry.is_none());
+    }
+
+    #[test]
+    fn coming_to_the_front_doesnt_wait_for_the_next_try() {
+        let (mut app, _rt, _rx) = app();
+        for _ in 0..6 {
+            app.engine_start_failed("offline".into());
+        }
+        app.handle(Msg::Foreground(false));
+        app.handle(Msg::Foreground(true));
+        app.retry_due();
+        assert!(app.engine_launching);
+    }
+
+    #[test]
+    fn a_saved_session_is_never_given_up_on_for_want_of_a_network() {
+        let (mut app, _rt, _rx) = app();
+        app.api = None;
+        app.auth_state = AuthState::SigningIn;
+        for _ in 0..50 {
+            app.handle(Msg::SignedIn(0, Err("error sending request".into())));
+            assert!(app.resume_retry.is_some_and(|(at, _)| at <= Instant::now() + Duration::from_secs(30)));
+        }
+        // Spotify ending it is another matter.
+        app.handle(Msg::SignedIn(0, Err("Server returned error response: invalid_grant".into())));
+        assert!(app.resume_retry.is_none());
+        assert_eq!(app.auth_error.as_deref(), Some("Your Spotify session ended. Sign in again."));
+    }
+
+    #[test]
+    fn songs_played_as_a_list_carry_on_after_a_reconnect() {
+        let (mut app, _rt, _rx) = app();
+        let song = app.pb.uri().to_string();
+        app.play_now(json!({ "uris": ["spotify:track:a", song, "spotify:track:c"], "offset": { "position": 1 } }), None);
+        // What Spotify calls such a list; asked to play it, it answers 400.
+        let state = json!({ "device": { "id": "me", "name": "iPhone" }, "is_playing": true, "progress_ms": 9000, "context": { "uri": "spotify:web-api" }, "item": { "uri": song, "duration_ms": 200_000 } });
+        app.apply_player_state(state);
+        assert_eq!(app.pb.context_uri, "");
+        let body = app.resume_body().unwrap();
+        assert_eq!((&body["uris"][1], &body["offset"]["position"], &body["uris"][2]), (&json!(song), &json!(1), &json!("spotify:track:c")));
+        assert!(body.get("context_uri").is_none());
+    }
+
+    #[test]
+    fn the_lock_screen_keeps_its_controls_while_the_player_is_replaced() {
+        let (mut app, _rt, _rx) = app();
+        assert!(app.pb.item.is_some(), "the demo has a song on");
+        assert!(!app.on_this_iphone(), "it hasn't played here yet");
+        // It did, and the player was lost: no engine, no device, for a few seconds.
+        app.was_here = true;
+        app.pb.is_playing = true;
+        app.pending_play = Some(PendingPlay::resume(app.resume_body().unwrap(), false));
+        app.start_engine();
+        assert!(app.on_this_iphone() && app.waiting_to_sound(), "iOS is asked for time");
+        app.apply_player_state(Value::Null);
+        assert!(app.pb.is_playing, "Spotify knowing of nothing playing is no news");
+        // Another device started playing meanwhile.
+        app.apply_player_state(json!({ "device": { "id": "tv", "name": "TV" }, "is_playing": true, "item": { "uri": "spotify:track:x" } }));
+        assert!(!app.on_this_iphone());
+        app.note_where();
+        app.apply_player_state(Value::Null);
+        assert!(!app.on_this_iphone(), "nor afterwards");
     }
 }

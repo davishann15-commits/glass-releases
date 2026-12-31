@@ -32,7 +32,7 @@ Source references: `app` = src/app.rs, `pages` = src/ui/pages.rs, etc. iOS paths
 | Shortcuts sheet ⌘/ | modals:24 | `ShortcutsSheet` (command "keyboard shortcuts", ⌘/) | | build | ✅ | |
 | About | modals:47 | `AboutSheet` + "Open-source licenses" (`LicensesView`) | `Resources/THIRD-PARTY.txt` from `scripts/licenses.py`: the 379 crates linked into the app with versions, licenses, repositories and the 242 distinct license texts, plus LAME and ByeTunes' MIT notice | build | ✅ | |
 | Mini player (always on top) | mini.rs | the persistent player bar + lock screen / Control Center | | — | ✖ | iOS has no floating windows for audio apps; video PiP isn't used for music |
-| Full-screen Now Playing | mini.rs:102 | Now Playing slides up over the app; pull it down to close (the app shows behind as it goes); artwork: swipe for next/previous, double-tap to like, tap for the album | | UI test `testPlayerGestures` (open by swipe, close by pull) | ✅ | |
+| Full-screen Now Playing | mini.rs:102 | Now Playing slides up over the app; pull it down to close (the app shows behind as it goes); artwork: swipe for next/previous, double-tap to like, tap for the cover and controls only (the album is in the ⋯ menu) | | UI tests `testPlayerGestures` (open by swipe, close by pull), `testCoverAndControlsOnly` | ✅ | |
 | Window drag, zoom, close-to-minimize, open at login, single instance, window size | window_fx, instance, app:4044 | — | | — | ✖ | No iOS equivalents; scene restoration keeps tab/page state while the app lives |
 | Drop files from Finder | ui/mod.rs:389 | whole window (`RootView` `.onDrop`) | `LocalImport.drop` copies into Documents/Imported → core `add_files` with `Store.dropTarget` (the playlist on screen when you can add to it, a local playlist, else Local Files) — desktop `file_target` | build | 🧪 | Drag and drop is iPad/visionOS-style (from Files or another app); needs a manual check on iPad |
 
@@ -213,6 +213,45 @@ Left out of ByeTunes on purpose: downloads and its backend, metadata and lyrics 
 the Apple Music catalog matching, ringtones, the library browser and editors, smart
 playlists, the repair tools, snapshots, Picture in Picture, Shortcuts, and deleting
 files in the music folder that the library doesn't list (ByeTunes' garbage collection).
+
+## iOS only: CarPlay
+
+Not a desktop feature. Which of these a car shows depends on the signature (BUILD.md ▸ CarPlay).
+
+**On any iPhone**, no entitlement:
+
+| Feature | iOS | Test | Status | Notes |
+|---|---|---|---|---|
+| The lyrics as the picture on the car's Now Playing screen, line by line, in the album's or the theme's colors | `CarCard`, `CarDisplays`; Settings › In the car | `CarUITests`, debug launch `-carCard` | ✅ sim-demo / 🧪 car | How often a car redraws the picture is up to it |
+| The line being sung as a Live Activity: CarPlay Dashboard (iOS 26), Lock Screen, Dynamic Island | `GlassWidgets/LiveActivity.swift` | simulator, Lock Screen and island | ✅ sim-demo / 🧪 car | iOS starts one only while Glass is open or from its widgets |
+| Widgets: player, lyrics, up next, playlists (tap to play) | `GlassWidgets/Widgets.swift`, `Shared/GlassShared.swift` | by hand on the simulator's Home Screen | ✅ sim-demo / 🧪 car | Need the app group; iOS limits how often widgets refresh, so the line can trail |
+
+**As an audio app**, with Apple's CarPlay audio entitlement:
+
+| Feature | iOS | Test | Status | Notes |
+|---|---|---|---|---|
+| Listen (Liked Songs, playlists, albums), Lyrics (follows the line; tap a line to go there), Up Next (tap to skip to it); Now Playing with like, shuffle, repeat, lyrics, playlists | `CarApp` | build only | 🧪 car, never seen running | Apple's own screens: no theme colors outside the picture |
+
+**Glass's own drawn screen**, on TrollStore and jailbroken installs:
+
+| Feature | iOS | Test | Status | Notes |
+|---|---|---|---|---|
+| The screen: theme colors and font, album colors behind it, cover, title, progress, lyrics following the song (word by word where the lyrics have it, else by line, else plain text scrolled with the song) | `Glass/CarPlay/CarScreen.swift` (the phone's `GlassBackground`, `SyncedLyrics`, `Look`) | debug launch `-demo -carScreen` in the simulator | ✅ sim-demo / 🧪 car | Seen drawn on the phone's screen at a car's proportions, not on a CarPlay display |
+| Layouts (cover and lyrics, lyrics only, cover only), lyric size (4 steps) | `CarLayout`, `CarLyricsSize`; kept in UserDefaults | same | ✅ sim-demo / 🧪 car | A narrow screen shows lyrics only instead of the split |
+| Previous, play / pause, next (at the side), like (in the bar); swipe across to skip | `CarPlaySceneDelegate` (`CPMapTemplate`'s three map buttons, a bar button, its pan gesture) | build | 🧪 car | The drawn screen itself takes no touches (CarPlay's rule); some cars don't pass swipes on |
+| Library: Liked Songs, playlists, albums, most recently played first; choosing one plays it | `CPListTemplate` | build | 🧪 car | Capped at what CarPlay allows in a list; no search, no song lists |
+| Look: layout, lyric size, album colors on/off, the theme panel's color presets | `CPListTemplate`s; the colors are the theme itself, so the phone changes too | build | 🧪 car | Fonts, single colors and how lyrics move are set on the phone |
+| Shown only on TrollStore / jailbroken installs | `com.apple.developer.carplay-maps` added by `scripts/package-ipa.sh` | — | by design | Apple doesn't grant it to a music app |
+
+## iOS only: iPhone Duo
+
+| Feature | iOS | Test | Status | Notes |
+|---|---|---|---|---|
+| Folded, unfolded, half folded (book and table), upright and on its side: shell, library, Now Playing, assistant | `Fold`, `Spread`, `StripBar`, `RootView`, `LibraryScreen` | iOS 27.2 simulator, by hand | ✅ sim-demo / 🧪 device | Layouts: ARCHITECTURE.md ▸ Layouts |
+| Folding keeps the pane, the song and the open playlist | `SpreadLayout`, `LibraryScreen.follow` | same | ✅ sim-demo / 🧪 device | A playlist opens at its top on the other screen |
+| Cover and controls only, remembered for each way of holding it; from the cover or the lit button | `Store.coverOnly`, `Board`, Settings › iPhone Duo | UI test `testCoverAndControlsOnly`, every posture | ✅ sim-demo / 🧪 device | |
+| Arrange Now Playing: drag, resize, add, take away, undo, reset; one arrangement for each way of holding it | `NowLayout`, `BoardEditor`, `ArrangeTools` | UI tests `testArranging`, `testArrangementIsKept`, every posture | ✅ sim-demo / 🧪 device | Now Playing only: the other pages keep Glass's layouts |
+| Buttons and sheets clear of the camera's hole and the clock | `GeometryProxy.camera`, `StripBar`, `HalfSheet` | by hand, folded on its side both ways round | ✅ sim-demo / 🧪 device | |
 
 ## Known differences that are by design
 

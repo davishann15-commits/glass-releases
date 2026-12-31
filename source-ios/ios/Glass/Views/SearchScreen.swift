@@ -14,7 +14,8 @@ struct SearchScreen: View {
         let look = Look.shared
         let route = Route.search(query: committed, filter: store.searchFilter)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: look.sp(1.5)) {
+            // Not lazy, as on any page (`PageScreen`).
+            VStack(alignment: .leading, spacing: look.sp(1.5)) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(look.sub)
                     Text(">").gFont(14).foregroundStyle(focused ? accent : look.sub)
@@ -43,6 +44,7 @@ struct SearchScreen: View {
                 }
                 SearchResults(route: route, query: committed)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.bottom, 40)
         }
