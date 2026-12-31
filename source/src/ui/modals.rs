@@ -46,7 +46,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.add_space(theme::sp(0.75));
                     ui.label(
                         RichText::new(
-                            "Built on librespot (audio, Spotify Connect and Spotify's own services), egui and rodio. Glass isn't affiliated with Spotify. Playback requires Spotify Premium.",
+                            "Built with Rustify's playback engine and audio output, egui, and librespot's data services. Glass isn't affiliated with Spotify. Playback requires Spotify Premium.",
                         )
                         .color(col::sub()),
                     );

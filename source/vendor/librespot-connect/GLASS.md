@@ -69,6 +69,16 @@ Changes (all marked `Glass` in the source):
   - `PlayerEvent::Failed` (Glass's librespot-playback: a song that couldn't
     be fetched for now) is left alone: nothing is marked unavailable and
     nothing is skipped. The app reconnects and carries on.
+- `src/spirc.rs` — a dealer connection that drops and comes back no longer stops or
+  disturbs the song (phones drop it often; the audio doesn't use it):
+  - No device being active isn't another device taking over (`Standing`). Upstream
+    compared the active device's id with its own, so Spotify saying "none", which it
+    does when it loses track of a device whose connection dropped, paused and stopped
+    the music. Glass tells Spotify again that this device plays (`glass_insist`).
+  - Registering on the new connection while a song plays doesn't load what Spotify last
+    knew this device to be playing over it.
+  - If registering fails there, it's tried again (`REGISTER_AGAIN`, up to
+    `REGISTER_TRIES`) instead of ending the loop, and with it the song.
 - `src/spirc.rs`, `src/state/tracks.rs`, `src/glass.rs` — the queue:
   `set_queue_hook` hears what's next with each state update (URIs, and which
   the user queued; with `Spirc::glass_id` to tell devices apart), and
@@ -82,3 +92,8 @@ spoken by Spotify's text-to-speech service (`/client-tts/v1/fulfill`, the
 
 Test (plays the DJ at volume 0 on a test device):
 `cargo test --release live_dj -- --ignored --nocapture` in the app.
+- `src/context_resolver.rs` — autoplay after a plain list of songs is asked for with the
+  song it ends with. Upstream asked with the list's placeholder (`spotify:web-api`),
+  which Spotify answers with 400, so the music stopped at the list's end.
+- `src/spirc.rs` — what starts and stops the music is logged: the app's Play, Pause and
+  Disconnect, and Pause, Resume and Transfer from another Spotify app.

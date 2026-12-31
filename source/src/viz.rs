@@ -1,7 +1,7 @@
-//! The audio visualizer's analysis. The tap in librespot-playback hands over
-//! every sample as it's played (Spotify through the playback engine and
-//! local files alike); the last 2048 are kept here, and a spectrum is worked
-//! out from them on demand, only while the visualizer is on screen.
+//! The audio visualizer's analysis. Rustify's audio output hands over every
+//! sample as it's played (Spotify songs, local files and the DJ's voice alike);
+//! the last 2048 are kept here, and a spectrum is worked out from them on
+//! demand, only while the visualizer is on screen.
 //!
 //! The audio thread never waits (if the buffer is busy, that block is skipped)
 //! and never allocates; the analysis reuses its buffers from frame to frame.
@@ -22,7 +22,7 @@ static RING: Mutex<Ring> = Mutex::new(Ring { data: [0.0; N], pos: 0, rate: 44_10
 
 /// Starts receiving played audio. Call once at startup.
 pub fn install() {
-    librespot_playback::tap::set(Box::new(push));
+    rustify_audio::tap::set(Box::new(push));
 }
 
 /// Demo mode only: something for the visualizer to show without real audio.

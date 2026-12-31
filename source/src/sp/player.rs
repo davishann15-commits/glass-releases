@@ -140,6 +140,8 @@ impl Sp {
             "id": id, "name": d.name, "type": device_type(d.device_type.enum_value_or_default()),
             "is_active": c.active_device_id == id, "is_restricted": false, "is_private_session": d.is_private_session,
             "volume_percent": (d.volume as u64 * 100 + 32_767) / 65_535, "supports_volume": true,
+            // What kind of player it is (see `recover::other_device`).
+            "brand": d.brand, "model": d.model, "software": d.device_software_version, "can_play": d.can_play, "is_offline": d.is_offline,
         }))
     }
 

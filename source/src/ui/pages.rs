@@ -1934,7 +1934,7 @@ fn activity(app: &mut App, ui: &mut Ui) {
             ("accounts.spotify.com", "Sign-in (OAuth with PKCE) and token refresh"),
             ("Spotify spclient + api-partner.spotify.com", "Library, search, pages and playback commands (logged below)"),
             ("lrclib.net", "Lyrics: the title, artist, album and length of the song whose lyrics are on screen (logged below)"),
-            ("Spotify access points + audio CDN", "Encrypted audio streams and Spotify Connect, via librespot"),
+            ("Spotify access points + audio CDN", "Encrypted audio streams and Spotify Connect, via Rustify"),
             ("i.scdn.co / mosaic.scdn.co / lexicon-assets.spotifycdn.com", "Cover art, artist images and the DJ's cover"),
             ("github.com", "Checking for and downloading updates (release builds)"),
             ("jiosaavn.com, youtube.com and their CDNs", "Only when you save songs as files: finding and downloading them"),
@@ -1959,7 +1959,6 @@ fn activity(app: &mut App, ui: &mut Ui) {
         let files = [
             ("settings.json", cfg.join("settings.json"), "Your preferences, folders and pins"),
             ("session.json", cfg.join("session.json"), "Spotify refresh token (readable only by you)"),
-            ("credentials.json", cfg.join("credentials.json"), "librespot's reusable login (readable only by you)"),
             ("device_id", cfg.join("device_id"), "This computer's Spotify Connect ID"),
             ("data_device_id", cfg.join("data_device_id"), "The ID of Glass's connection for your library and pages"),
             ("queries.json", cfg.join("queries.json"), "Spotify's current page queries, read from Spotify.app"),

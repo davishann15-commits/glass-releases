@@ -1,4 +1,4 @@
-//! Local files: scan the folders listed in Settings, play them with rodio,
+//! Local files: scan the folders listed in Settings, play them with Rustify's audio player,
 //! find the ones a Spotify playlist refers to, and edit their tags.
 //! These files leave this computer only when sharing is on, and then only for
 //! your own paired computers (see `share`).
@@ -472,14 +472,12 @@ type Covers = HashMap<String, Option<Option<Arc<[u8]>>>>;
 /// Serves embedded covers to egui's image loaders: `localcover://<path>`.
 /// Files are read off the UI thread, two at a time (a folder of albums on a
 /// slow disk would otherwise stall the window). (The iOS app has its own; see ios/.)
-#[cfg(not(glass_mobile))]
 pub struct CoverLoader {
     rt: tokio::runtime::Handle,
     slots: Arc<tokio::sync::Semaphore>,
     cache: Arc<Mutex<Covers>>,
 }
 
-#[cfg(not(glass_mobile))]
 impl CoverLoader {
     pub fn new(rt: tokio::runtime::Handle) -> Self {
         Self { rt, slots: Arc::new(tokio::sync::Semaphore::new(2)), cache: Arc::default() }
@@ -513,7 +511,6 @@ fn cover_mime(b: &[u8]) -> &'static str {
     }
 }
 
-#[cfg(not(glass_mobile))]
 impl eframe::egui::load::BytesLoader for CoverLoader {
     fn id(&self) -> &str {
         "glass::local::CoverLoader"
@@ -561,34 +558,26 @@ impl eframe::egui::load::BytesLoader for CoverLoader {
     }
 }
 
-/// A minimal queue player for local files.
+/// A minimal queue player for local files, on rustify-audio's cpal/AVAudioSession
+/// output (the same output stack Spotify songs use on iOS). Each file is decoded
+/// by rustify-audio's Symphonia `StreamDecoder`, including FLAC/MP3/AAC/WAV/ALAC.
 pub struct LocalPlayer {
-    /// The output; `sink` plays into its mixer. Let go after a while paused
-    /// (an open output pulls silence all the time), and opened again to resume.
-    stream: Option<rodio::OutputStream>,
-    sink: rodio::Sink,
-    /// When playback was paused.
+    player: Option<rustify_audio::Player>,
+    paused: bool,
     paused_at: Option<Instant>,
-    /// Where to carry on from while the output is let go.
     resume_at: u64,
-    /// Shared with Local Files when that's what's playing (copied only if it's edited).
     pub queue: Arc<Vec<LocalTrack>>,
     pub index: usize,
     pub active: bool,
-    /// The slider position (0–1); every new file starts at it.
     volume: f32,
-    /// How many songs right after the current one were queued (`queue_songs`).
     queued: usize,
 }
 
 impl LocalPlayer {
     pub fn new() -> Option<Self> {
-        let stream = open_output()?;
-        let sink = rodio::Sink::connect_new(stream.mixer());
-        Some(Self { stream: Some(stream), sink, paused_at: None, resume_at: 0, queue: Arc::default(), index: 0, active: false, volume: 1.0, queued: 0 })
+        Some(Self { player: None, paused: false, paused_at: None, resume_at: 0, queue: Arc::default(), index: 0, active: false, volume: 1.0, queued: 0 })
     }
 
-    /// The file playing (to mark it in lists, even after a rescan reorders them).
     pub fn path_playing(&self) -> Option<PathBuf> {
         self.current().map(|t| t.path.clone())
     }
@@ -601,66 +590,56 @@ impl LocalPlayer {
         self.queue = queue;
         self.index = index;
         self.queued = 0;
+        self.resume_at = 0;
         self.start_current();
     }
 
     fn start_current(&mut self) {
-        self.sink.stop();
+        self.player = None;
+        self.paused = false;
         self.paused_at = None;
-        if self.stream.is_none() {
-            self.stream = open_output();
-        }
-        let Some(stream) = self.stream.as_ref() else {
-            self.active = false;
-            return;
-        };
-        self.sink = rodio::Sink::connect_new(stream.mixer());
-        self.set_volume(self.volume);
         self.active = false;
-        // A file that can't be opened or decoded is skipped, not the end of playback.
         while let Some(t) = self.queue.get(self.index) {
-            if let Ok(file) = std::fs::File::open(&t.path)
-                && let Ok(dec) = rodio::Decoder::try_from(file)
-            {
-                // The visualizer sees what's played (see `crate::viz`).
-                self.sink.append(librespot_playback::tap::tapped(dec));
-                self.sink.play();
-                self.active = true;
-                return;
+            if let Ok(dec) = rustify_audio::StreamDecoder::file(&t.path) {
+                let duration_ms = dec.duration_ms();
+                let title = if t.artist.is_empty() { t.title.clone() } else { format!("{} - {}", t.artist, t.title) };
+                match rustify_audio::Player::play_decoder(dec, duration_ms, None, Arc::new(rustify_audio::EqShared::new()), self.volume, &title) {
+                    Ok(p) => {
+                        self.player = Some(p);
+                        self.active = true;
+                        return;
+                    }
+                    Err(e) => log::warn!("can't play {}: {e}", t.path.display()),
+                }
+            } else {
+                log::warn!("can't play {}", t.path.display());
             }
-            log::warn!("can't play {}", t.path.display());
             self.index += 1;
         }
     }
 
     pub fn is_playing(&self) -> bool {
-        self.active && self.stream.is_some() && !self.sink.is_paused() && !self.sink.empty()
+        self.active && self.player.is_some() && !self.paused && !self.player.as_ref().is_some_and(|p| p.is_finished())
     }
 
-    /// The system output changed: carry on from the same spot on the new
-    /// default device (paused if it was paused). With the output let go,
-    /// resuming opens the new default anyway.
+    /// The system output changed: carry on from the same spot on the new route
+    /// (paused if it was paused).
     pub fn follow_output(&mut self) {
-        if self.stream.is_none() {
+        if !self.active {
             return;
         }
-        let Some(stream) = open_output() else { return };
-        let (was_active, paused_at, pos) = (self.active, self.paused_at, self.position_ms());
-        self.sink.stop();
-        self.sink = rodio::Sink::connect_new(stream.mixer());
-        self.stream = Some(stream);
-        self.set_volume(self.volume);
-        if was_active {
-            self.start_current();
-            self.seek(pos);
-            if paused_at.is_some() {
-                self.sink.pause();
-                self.paused_at = paused_at;
+        let (pos, was_paused) = (self.position_ms(), self.paused);
+        self.start_current();
+        self.seek(pos);
+        if was_paused {
+            if let Some(p) = self.player.as_ref() {
+                p.pause();
             }
+            self.paused = true;
+            self.paused_at = Some(Instant::now());
         }
     }
 
-    /// Adds songs after the current one, or at the end. Returns how many.
     pub fn enqueue(&mut self, tracks: Vec<LocalTrack>, next: bool) -> usize {
         let n = tracks.len();
         if next && self.active {
@@ -672,9 +651,6 @@ impl LocalPlayer {
         n
     }
 
-    /// Queues songs: after the current one and those queued before them, in order.
-    // Now Playing's queue on iOS (the desktop's assistant uses `enqueue`).
-    #[cfg_attr(not(glass_mobile), allow(dead_code))]
     pub fn queue_songs(&mut self, tracks: Vec<LocalTrack>) -> usize {
         let n = tracks.len();
         let at = (self.index + 1 + self.queued).min(self.queue.len());
@@ -683,17 +659,10 @@ impl LocalPlayer {
         n
     }
 
-    /// How many of the songs after the current one were queued.
-    // Now Playing's queue on iOS (the desktop's assistant uses `enqueue`).
-    #[cfg_attr(not(glass_mobile), allow(dead_code))]
     pub fn queued(&self) -> usize {
         self.queued.min(self.queue.len().saturating_sub(self.index + 1))
     }
 
-    /// Moves the song `from` places after the current one to `to` places after it.
-    /// One moved into or out of the queued songs joins or leaves them.
-    // Now Playing's queue on iOS (the desktop's assistant uses `enqueue`).
-    #[cfg_attr(not(glass_mobile), allow(dead_code))]
     pub fn move_upcoming(&mut self, from: usize, to: usize) -> bool {
         let (a, b) = (self.index + 1 + from, self.index + 1 + to);
         if !self.active || a >= self.queue.len() || b >= self.queue.len() || a == b {
@@ -711,7 +680,6 @@ impl LocalPlayer {
         true
     }
 
-    /// Removes queued (not yet playing) copies of these files: undo for `enqueue`.
     pub fn dequeue(&mut self, paths: &[PathBuf]) -> usize {
         let mut removed = 0;
         let mut i = self.index + 1;
@@ -726,7 +694,6 @@ impl LocalPlayer {
         removed
     }
 
-    /// What's playing and what comes after it.
     pub fn upcoming(&self) -> Vec<PathBuf> {
         if !self.active {
             return Vec::new();
@@ -735,28 +702,39 @@ impl LocalPlayer {
     }
 
     pub fn toggle(&mut self) {
-        if self.stream.is_none() {
+        if self.player.is_none() {
             let at = self.resume_at;
             self.start_current();
             self.seek(at);
-        } else if self.sink.is_paused() {
-            self.sink.play();
+            return;
+        }
+        if self.paused {
+            if let Some(p) = self.player.as_ref() {
+                p.resume();
+            }
+            self.paused = false;
             self.paused_at = None;
         } else {
-            self.sink.pause();
+            if let Some(p) = self.player.as_ref() {
+                p.pause();
+            }
+            self.paused = true;
             self.paused_at = Some(Instant::now());
         }
     }
 
     pub fn stop(&mut self) {
-        self.sink.stop();
+        self.player = None;
         self.active = false;
+        self.paused = false;
+        self.paused_at = None;
     }
 
     pub fn next(&mut self) {
         if self.index + 1 < self.queue.len() {
             self.index += 1;
             self.queued = self.queued.saturating_sub(1);
+            self.resume_at = 0;
             self.start_current();
         } else {
             self.stop();
@@ -769,48 +747,43 @@ impl LocalPlayer {
         } else {
             self.index -= 1;
             self.queued = 0;
+            self.resume_at = 0;
             self.start_current();
         }
     }
 
     pub fn seek(&mut self, ms: u64) {
-        // Without an output nothing reads the file, and rodio's seek would wait for that.
-        if self.stream.is_none() {
+        if let Some(p) = self.player.as_ref() {
+            let _ = p.seek_ms(ms);
+        } else {
             self.resume_at = ms;
-            return;
         }
-        let _ = self.sink.try_seek(Duration::from_millis(ms));
     }
 
     pub fn position_ms(&self) -> u64 {
-        if self.stream.is_none() { self.resume_at } else { self.sink.get_pos().as_millis() as u64 }
+        self.player.as_ref().map_or(self.resume_at, |p| p.position_ms())
     }
 
     pub fn set_volume(&mut self, v: f32) {
-        self.volume = v;
-        self.sink.set_volume(v * v);
+        self.volume = v.clamp(0.0, 1.0);
+        if let Some(p) = self.player.as_ref() {
+            p.set_volume(self.volume);
+        }
     }
 
-    /// Call every frame: moves to the next file when one finishes, and lets
-    /// go of the output after half a minute paused.
     pub fn tick(&mut self) {
-        if !self.active || self.stream.is_none() {
+        if !self.active {
             return;
         }
-        if self.sink.empty() {
+        let finished = self.player.as_ref().is_none_or(|p| p.is_finished());
+        if finished {
             self.next();
-        } else if self.paused_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+        } else if self.paused && self.paused_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
             self.resume_at = self.position_ms();
-            self.sink.stop();
-            self.stream = None;
+            self.player = None;
+            self.paused = false;
         }
     }
-}
-
-fn open_output() -> Option<rodio::OutputStream> {
-    let mut stream = rodio::OutputStreamBuilder::open_default_stream().ok()?;
-    stream.log_on_drop(false);
-    Some(stream)
 }
 
 #[cfg(test)]
@@ -940,11 +913,11 @@ mod tests {
         p.seek(400);
         p.paused_at = Some(Instant::now() - Duration::from_secs(31));
         p.tick();
-        assert!(p.stream.is_none() && p.current().is_some(), "let go, still the song");
+        assert!(p.player.is_none() && p.current().is_some(), "let go, still the song");
         assert_eq!(p.position_ms(), 400);
         p.seek(300);
         p.toggle();
-        assert!(p.stream.is_some() && p.is_playing());
+        assert!(p.player.is_some() && p.is_playing());
         assert!((300..700).contains(&p.position_ms()), "{}", p.position_ms());
         let _ = std::fs::remove_dir_all(&dir);
     }

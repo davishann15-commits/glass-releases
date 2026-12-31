@@ -1,0 +1,291 @@
+// Wire subset verified against Desktop 1.3.14.3042. Omitted tags are intentional.
+syntax = "proto3";
+
+message ClusterUpdate {
+  Cluster cluster = 1;
+  ClusterUpdateReason update_reason = 2;
+  string ack_id = 3;
+  repeated string devices_that_changed = 4;
+}
+enum ClusterUpdateReason {
+  UNKNOWN_CLUSTER_UPDATE_REASON = 0;
+  DEVICES_DISAPPEARED = 1;
+  DEVICE_STATE_CHANGED = 2;
+  NEW_DEVICE_APPEARED = 3;
+  DEVICE_VOLUME_CHANGED = 4;
+  DEVICE_ALIAS_CHANGED = 5;
+  DEVICE_NEW_CONNECTION = 6;
+}
+message Cluster {
+  int64 changed_timestamp_ms = 1;
+  string active_device_id = 2;
+  RemoteState player_state = 3;
+  map<string, DeviceInfo> device = 4;
+  bytes transfer_data = 5;
+  uint64 transfer_data_timestamp = 6;
+  bool need_full_player_state = 8;
+  int64 server_timestamp_ms = 9;
+  bool needs_state_updates = 10;
+  uint64 started_playing_at_timestamp = 11;
+  bool needs_local_devices = 13;
+  bool is_private_player_state = 14;
+}
+message PutStateRequest {
+  Device device = 2;
+  MemberType member_type = 3;
+  bool is_active = 4;
+  PutStateReason put_state_reason = 5;
+  uint32 message_id = 6;
+  string last_command_sent_by_device_id = 7;
+  uint32 last_command_message_id = 8;
+  uint64 started_playing_at = 9;
+  uint64 has_been_playing_for_ms = 11;
+  uint64 client_side_timestamp = 12;
+}
+enum MemberType {
+  SPIRC_V2 = 0;
+  SPIRC_V3 = 1;
+  CONNECT_STATE = 2;
+  CONNECT_STATE_EXTENDED = 5;
+  ACTIVE_DEVICE_TRACKER = 6;
+  PLAY_TOKEN = 7;
+}
+enum PutStateReason {
+  UNKNOWN_PUT_STATE_REASON = 0;
+  SPIRC_HELLO = 1;
+  SPIRC_NOTIFY = 2;
+  NEW_DEVICE = 3;
+  PLAYER_STATE_CHANGED = 4;
+  VOLUME_CHANGED = 5;
+  PICKER_OPENED = 6;
+  BECAME_INACTIVE = 7;
+  ALIAS_CHANGED = 8;
+  NEW_CONNECTION = 9;
+  PULL_PLAYBACK = 10;
+  AUDIO_DRIVER_INFO_CHANGED = 11;
+  PUT_STATE_RATE_LIMITED = 12;
+  BACKEND_METADATA_APPLIED = 13;
+  LOCAL_DEVICES_CHANGED = 14;
+  GROUP_STATE_CHANGED = 15;
+  PRIVATE_SESSION_CHANGED = 16;
+}
+message Device {
+  DeviceInfo device_info = 1;
+  RemoteState player_state = 2;
+  bytes transfer_data = 4;
+}
+enum DeviceType {
+  UNKNOWN_DEVICE = 0;
+  COMPUTER = 1;
+  TABLET = 2;
+  SMARTPHONE = 3;
+  SPEAKER = 4;
+  TV = 5;
+  AVR = 6;
+  STB = 7;
+  AUDIO_DONGLE = 8;
+  GAME_CONSOLE = 9;
+  CAST_VIDEO = 10;
+  CAST_AUDIO = 11;
+  AUTOMOBILE = 12;
+  SMARTWATCH = 13;
+  CHROMEBOOK = 14;
+  UNKNOWN_SPOTIFY = 100;
+  CAR_THING = 101;
+  OBSERVER = 102;
+  HOME_THING = 103;
+}
+message DeviceInfo {
+  bool can_play = 1;
+  uint32 volume = 2;
+  string name = 3;
+  Capabilities capabilities = 4;
+  string device_software_version = 6;
+  DeviceType device_type = 7;
+  string spirc_version = 9;
+  string device_id = 10;
+  bool is_private_session = 11;
+  bool is_social_connect = 12;
+  string client_id = 13;
+  string brand = 14;
+  string model = 15;
+  map<string, string> metadata_map = 16;
+  string product_id = 17;
+  string deduplication_id = 18;
+  uint32 selected_alias_id = 19;
+  map<string, DeviceAlias> device_aliases = 20;
+  bool is_offline = 21;
+  string public_ip = 22;
+  string license = 23;
+  bool is_group = 25;
+  bool is_dynamic_device = 26;
+  repeated string disallow_playback_reasons = 27;
+  repeated string disallow_transfer_reasons = 28;
+  bool is_locally_discovered = 29;
+  string group_instance = 31;
+  bool is_public = 32;
+  bool is_wol_capable = 34;
+}
+message DeviceAlias {
+  uint32 id = 1;
+  string display_name = 2;
+  bool is_group = 3;
+}
+message Capabilities {
+  bool can_be_player = 2;
+  bool restrict_to_local = 3;
+  bool gaia_eq_connect_id = 5;
+  bool supports_logout = 6;
+  bool is_observable = 7;
+  int32 volume_steps = 8;
+  repeated string supported_types = 9;
+  bool command_acks = 10;
+  bool supports_rename = 11;
+  bool hidden = 12;
+  bool disable_volume = 13;
+  bool connect_disabled = 14;
+  bool supports_playlist_v2 = 15;
+  bool is_controllable = 16;
+  bool supports_external_episodes = 17;
+  bool supports_set_backend_metadata = 18;
+  bool supports_transfer_command = 19;
+  bool supports_command_request = 20;
+  bool is_voice_enabled = 21;
+  bool needs_full_player_state = 22;
+  bool supports_gzip_pushes = 23;
+  bool supports_set_options_command = 25;
+  string connect_capabilities = 27;
+  bool supports_rooms = 28;
+  bool supports_dj = 29;
+  bool supports_smart_shuffle_mode = 33;
+  bool supports_remote_sleep_timer = 34;
+  bool supports_ping_request = 35;
+  bool supports_playlist_mixing = 36;
+  bool supports_remote_audio_quality_control = 37;
+  bool supports_zephyr = 38;
+  bool supports_gapless = 39;
+  bool supports_crossfade = 40;
+  bool supports_remote_equalizer = 41;
+  bool supports_remote_normalization = 42;
+  uint32 max_dodo = 43;
+  bool supports_parked_transfer = 45;
+}
+message SetVolumeCommand {
+  int32 volume = 1;
+  CommandOptions command_options = 2;
+  string sent_by_device_id = 5;
+}
+message CommandOptions { int32 message_id = 1; }
+
+message RemoteState {
+  int64 timestamp = 1;
+  string context_uri = 2;
+  string context_url = 3;
+  ContextIndex index = 6;
+  ProvidedTrack track = 7;
+  string playback_id = 8;
+  double playback_speed = 9;
+  int64 position_as_of_timestamp = 10;
+  int64 duration = 11;
+  bool is_playing = 12;
+  bool is_paused = 13;
+  bool is_buffering = 14;
+  bool is_system_initiated = 15;
+  ContextPlayerOptions options = 16;
+  Restrictions restrictions = 17;
+  repeated ProvidedTrack prev_tracks = 19;
+  repeated ProvidedTrack next_tracks = 20;
+  map<string, string> context_metadata = 21;
+  map<string, string> page_metadata = 22;
+  string session_id = 23;
+  string queue_revision = 24;
+  int64 position = 25;
+  string session_command_id = 35;
+  string logical_playback_identifier = 39;
+  PlayOrigin play_origin = 5;
+  PlaybackQuality playback_quality = 32;
+}
+message PlayOrigin {
+  string feature_identifier = 1;
+  string feature_version = 2;
+  string view_uri = 3;
+  string external_referrer = 4;
+  string referrer_identifier = 5;
+}
+message PlaybackQuality {
+  int32 bitrate_level = 1;
+  int32 strategy = 2;
+  int32 target_bitrate_level = 3;
+  bool target_bitrate_available = 4;
+  int32 hifi_status = 5;
+  int32 highest_available_quality = 6;
+  int32 file_origin = 7;
+  int32 playing_sample_rate_hz = 8;
+  int32 hardware_sample_rate_hz = 9;
+  bool is_resampled = 11;
+  int32 playing_bit_depth = 13;
+}
+message Restrictions {
+  repeated string disallow_pausing_reasons = 1;
+  repeated string disallow_resuming_reasons = 2;
+  repeated string disallow_seeking_reasons = 3;
+  repeated string disallow_peeking_prev_reasons = 4;
+  repeated string disallow_peeking_next_reasons = 5;
+  repeated string disallow_skipping_prev_reasons = 6;
+  repeated string disallow_skipping_next_reasons = 7;
+  repeated string disallow_toggling_repeat_context_reasons = 8;
+  repeated string disallow_toggling_repeat_track_reasons = 9;
+  repeated string disallow_toggling_shuffle_reasons = 10;
+  repeated string disallow_set_queue_reasons = 11;
+  repeated string disallow_interrupting_playback_reasons = 12;
+  repeated string disallow_transferring_playback_reasons = 13;
+  repeated string disallow_remote_control_reasons = 14;
+  repeated string disallow_playing_reasons = 22;
+  repeated string disallow_stopping_reasons = 23;
+  repeated string disallow_add_to_queue_reasons = 24;
+}
+message ProvidedTrack {
+  string uri = 1;
+  string uid = 2;
+  map<string, string> metadata = 3;
+  string provider = 6;
+  string album_uri = 8;
+  string artist_uri = 10;
+}
+message ContextIndex { uint32 track = 2; }
+message ContextPlayerOptions {
+  bool shuffling_context = 1;
+  bool repeating_context = 2;
+  bool repeating_track = 3;
+}
+
+message TransferState {
+  ContextPlayerOptions options = 1;
+  Playback playback = 2;
+  Session current_session = 3;
+  Queue queue = 4;
+  string logical_playback_identifier = 8;
+}
+message Playback {
+  int64 timestamp = 1;
+  int32 position_as_of_timestamp = 2;
+  double playback_speed = 3;
+  bool is_paused = 4;
+  ContextTrack current_track = 5;
+}
+message ContextTrack {
+  string uri = 1;
+  string uid = 2;
+  bytes gid = 3;
+}
+message Session {
+  PlaybackContext context = 2;
+  string current_uid = 3;
+  string original_session_id = 9;
+}
+message PlaybackContext {
+  string uri = 1;
+  repeated ContextPage pages = 5;
+}
+message ContextPage { repeated ContextTrack tracks = 4; }
+message Queue { repeated ContextTrack tracks = 1; }

@@ -75,15 +75,15 @@ const IDLE: Duration = Duration::from_secs(600);
 const XPUI: &str = "/Applications/Spotify.app/Contents/Resources/Apps/xpui.spa";
 
 /// Persisted GraphQL queries, by operation name, as shipped in Spotify.app
-/// 1.3.6's xpui bundle. Spotify rotates these with app updates; when one is
+/// 1.3.13's xpui bundle. Spotify rotates these with app updates; when one is
 /// rejected, `rescan_queries` reads the current ones from the installed app (on
 /// macOS, where Spotify.app can be installed).
 const QUERIES: &[(&str, &str)] = &[
-    ("searchDesktop", "eef7cc54888d91bdd6802623477873caa3948ae173a0c34fd86827b267e94c03"),
+    ("searchDesktop", "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc"),
     ("userTopContent", "61b7353d3625780022dbc63d459eb64cd609e7e5e2a820f9160d65030efe2e15"),
     ("queryArtistOverview", "1ac33ddab5d39a3a9c27802774e6d78b9405cc188c6f75aed007df2a32737c72"),
     ("browseAll", "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001"),
-    ("browsePage", "f5c4e6d668f5716464a231c1cc8b22c1cbf6ad68b09929fd7de813a30581298b"),
+    ("browsePage", "6725ed9af4252225fb94a93debf333e019889f1e2ee732642a3285d0f342ed2d"),
 ];
 
 pub struct Sp {
@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(clip.status(), 200);
         let bytes = clip.bytes().await.unwrap();
         println!("{with} of {} have a preview; the first is {} KB", ids.len(), bytes.len() / 1024);
-        assert!(rodio::Decoder::new(std::io::Cursor::new(bytes.to_vec())).is_ok(), "the clip decodes");
+        assert!(rustify_audio::decode_file_bytes(bytes.to_vec(), "mp3").is_ok(), "the clip decodes");
     }
 
     /// Every route the UI uses, against the real account in Glass's cache.
@@ -1172,8 +1172,91 @@ mod tests {
         println!("playing={} item={} device={} ({}) progress={}", p["is_playing"], p["item"]["name"], p["device"]["name"], p["device"]["type"], p["progress_ms"]);
         let d = sp.handle(&Method::GET, "/me/player/devices", None, None).await.unwrap();
         for dev in d["devices"].as_array().cloned().unwrap_or_default() {
-            println!("device: {} ({}) active={}", dev["name"], dev["type"], dev["is_active"]);
+            println!(
+                "device: {} ({}) active={} brand={} model={} software={} can_play={} offline={}",
+                dev["name"], dev["type"], dev["is_active"], dev["brand"], dev["model"], dev["software"], dev["can_play"], dev["is_offline"]
+            );
         }
+    }
+
+    /// What playing on another device asks of Spotify (an account Spotify gives no
+    /// keys: `App::play_elsewhere`), on the device named by `GLASS_LIVE_DEVICE`: the
+    /// Spotify app, open, on this computer. It's the one Glass picks by itself there;
+    /// a Play sent to it while nothing is active starts it, and Spotify's player state
+    /// shows that within `recover::STARTS_WITHIN`; Pause and Play then work on it. Plays
+    /// one Liked Song aloud for a few seconds. A device that isn't listed is reported
+    /// and nothing is asserted; with `GLASS_LIVE_GONE` set (the app was quit a moment
+    /// ago), so is one that's still listed and doesn't start.
+    /// `GLASS_LIVE_DEVICE="…" cargo test live_play_elsewhere -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_play_elsewhere() {
+        let Ok(want) = std::env::var("GLASS_LIVE_DEVICE") else {
+            println!("GLASS_LIVE_DEVICE isn't set (a device's name); skipping");
+            return;
+        };
+        let cache = librespot_core::cache::Cache::new(Some(crate::config::config_dir()), None, None, None).unwrap();
+        let sp = Sp::connect_with(cache.credentials().expect("sign in to Glass first"), "", None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let call = |m: Method, path: String, body: Option<Value>| {
+            let sp = sp.clone();
+            async move { sp.handle(&m, &path, body.as_ref(), None).await }
+        };
+        let devices = call(Method::GET, "/me/player/devices".into(), None).await.unwrap();
+        let name = crate::share::computer_name();
+        let here = crate::recover::Here { kinds: &["Computer"], name: Some(&name), lone: false };
+        let picked = crate::recover::other_device(&devices, None, None, None, &here);
+        println!("picked by itself on this computer: {:?}", picked.as_ref().map(|p| &p.1));
+        let Some(id) = devices["devices"].as_array().and_then(|l| l.iter().find(|d| d["name"] == json!(want))).and_then(|d| d["id"].as_str()).map(str::to_string) else {
+            println!("{want} isn't listed: a Play would wait for a device");
+            return;
+        };
+        let expect_start = std::env::var_os("GLASS_LIVE_GONE").is_none();
+        if expect_start {
+            assert_eq!(picked.map(|p| p.0), Some(id.clone()), "the Spotify app on this computer is the one picked");
+        }
+        let liked = call(Method::GET, "/me/tracks?limit=50".into(), None).await.unwrap();
+        let uri = liked["items"].as_array().unwrap().iter().map(|i| &i["track"]).find(|t| t["is_local"] == false).unwrap()["uri"].as_str().unwrap().to_string();
+        let body = json!({ "uris": [uri], "position_ms": 30_000 });
+        let sent = crate::recover::Sent::new(&id, &body, None);
+        let asked = std::time::Instant::now();
+        let answer = call(Method::PUT, format!("/me/player/play?device_id={id}"), Some(body)).await;
+        println!("the Play was answered with {:?} after {:?}", answer.as_ref().map(|_| "ok").map_err(|e| e.to_string()), asked.elapsed());
+        let mut started = false;
+        while !sent.overdue() {
+            if sent.started(&call(Method::GET, "/me/player".into(), None).await.unwrap_or(Value::Null)) {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if !started {
+            println!("{want} didn't start within {:?}: taken for asleep, and the song waits", crate::recover::STARTS_WITHIN);
+            assert!(!expect_start, "it was expected to play");
+            return;
+        }
+        println!("ok  playing on {want} {:?} after the Play was sent", asked.elapsed());
+        // Glass is its remote from here.
+        let playing = |want_playing: bool| {
+            let sp = sp.clone();
+            async move {
+                for _ in 0..20 {
+                    if sp.handle(&Method::GET, "/me/player", None, None).await.is_ok_and(|p| p["is_playing"] == json!(want_playing)) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                false
+            }
+        };
+        call(Method::PUT, format!("/me/player/pause?device_id={id}"), None).await.unwrap();
+        assert!(playing(false).await, "paused from here");
+        println!("ok  pause");
+        call(Method::PUT, format!("/me/player/play?device_id={id}"), None).await.unwrap();
+        assert!(playing(true).await, "carried on from here");
+        call(Method::PUT, format!("/me/player/pause?device_id={id}"), None).await.unwrap();
+        assert!(playing(false).await);
+        println!("ok  play again, and pause");
     }
 
     /// Creates a throwaway playlist, edits it every way the UI can, then

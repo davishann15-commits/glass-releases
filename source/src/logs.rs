@@ -23,12 +23,14 @@ const SUFFIX: &str = ".log";
 
 /// What goes in the file: warnings and errors from everywhere, and what Glass and
 /// librespot say they're doing (songs loading, devices, reconnecting). Not the notes
-/// the tag reader makes about every local file it reads.
+/// the tag reader makes about every local file it reads, nor the decoder's about
+/// every stretch of a file it can't read (20,000 lines in five minutes, on a phone
+/// whose songs all came without their keys: the player's own line says it once).
 fn wanted(level: log::Level, target: &str) -> bool {
-    if target.starts_with("lofty") {
+    if target.starts_with("lofty") || target.starts_with("symphonia") {
         return level <= log::Level::Error;
     }
-    level <= log::Level::Warn || (level <= log::Level::Info && (target.starts_with("glass") || target.starts_with("librespot")))
+    level <= log::Level::Warn || (level <= log::Level::Info && (target.starts_with("glass") || target.starts_with("librespot") || target.starts_with("rustify")))
 }
 
 /// Days since 1970-01-01 as (year, month, day).
@@ -200,6 +202,7 @@ mod tests {
         assert!(!wanted(Info, "hyper::client"), "other libraries only when something's wrong");
         assert!(!wanted(Debug, "glass::app") && !wanted(Trace, "librespot_core::session"));
         assert!(!wanted(Warn, "lofty::mpeg::properties"), "the tag reader notes something about every other file");
+        assert!(!wanted(Warn, "symphonia_bundle_mp3::demuxer") && wanted(Error, "symphonia_core::probe"), "and the decoder, about every bit it skips");
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! The modules, roughly in the order data flows through them:
 //!
 //! - Spotify: `auth` (sign-in), `api` (the data client and its request log),
-//!   `sp` (Spotify's internal services behind it), `engine` (librespot
-//!   playback and the Spotify Connect device), `dsp` (equalizer and mono, and
-//!   the audio output), `audio_out` (following the system output), `viz`
-//!   (the visualizer's spectrum), `downloads` (songs kept on this computer), `dj`.
+//!   `sp` (Spotify's internal services behind it), `engine` (Rustify playback
+//!   and the Spotify Connect device), `dsp` (equalizer and mono settings),
+//!   `audio_out` (following the system output), `viz` (the visualizer's
+//!   spectrum), `downloads` (songs kept on this computer), `dj`.
 //! - Your own music: `local` (scanning and playing files), `playlists` (local
 //!   playlists), `share` (sending songs between your computers), `save_song`
 //!   (Share ▸ Download as M4A/MP3).
@@ -31,6 +31,8 @@ mod demo;
 mod dj;
 mod downloads;
 mod dsp;
+mod rustify_connect;
+#[path = "rustify_engine.rs"]
 mod engine;
 mod heap;
 mod instance;

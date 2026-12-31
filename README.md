@@ -23,6 +23,8 @@ A pacman package for x86_64, Wayland or X11; the PKGBUILD builds it anywhere els
 
 <br>
 
+**New in 1.0.0-beta.26:** Mac playback now runs on Rustify — PlayPlay key generation, stream fetching, decoding, queueing and Spotify Connect — replacing librespot's playback stack. [What changed, how playback is affected, and known issues](https://github.com/davishann15-commits/glass-releases/releases/tag/v1.0.0-beta.26).
+
 Glass does the things you'd expect from a Spotify app: your library, search,
 playlists, the queue, Spotify Connect, the DJ, and downloads. It's written in Rust and draws everything itself, so it starts fast,
 and it uses next to no CPU while it waits in the background.
@@ -73,10 +75,10 @@ once you've signed in to it.
 
 ## Build from source
 
-The [`source/`](source/) folder contains the Glass **1.0.0-beta.24** source code,
+The [`source/`](source/) folder contains the Glass **1.0.0-beta.26** source code,
 the version the Mac app updates itself to. (The Arch Linux package is still
 1.0.0-beta.23, built from an earlier copy of this folder.) The source was
-published from development commit `084b010b9373990cbc902fc6107c3125b0ebd783`.
+published from development commit `45f61d4c7184419a2080c6b9eeafe063950542a2`.
 
 Install stable Rust with [rustup](https://rustup.rs). On macOS, also install
 Apple's command-line developer tools (`xcode-select --install`), Autoconf,

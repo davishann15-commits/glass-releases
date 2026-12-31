@@ -73,6 +73,8 @@ pub struct Api {
     auth: Arc<Auth>,
     proxy: String,
     sp: Arc<tokio::sync::Mutex<Connection>>,
+    /// Counts the times every connection made so far was given up (see `reconnect`).
+    given_up: Arc<tokio::sync::watch::Sender<u64>>,
     pub log: NetLog,
     /// Told when Spotify pushes a change to the player state.
     on_player_change: Option<crate::sp::Changed>,
@@ -83,6 +85,8 @@ pub struct Api {
 struct Connection {
     sp: Option<Arc<Sp>>,
     failed: Option<(Instant, String)>,
+    /// `Api::given_up` when this was made: at any other count it's not used any more.
+    since: u64,
 }
 
 /// Percent-encode a query value.
@@ -99,7 +103,7 @@ pub fn enc(s: &str) -> String {
 
 impl Api {
     pub fn new(auth: Arc<Auth>, proxy: &str, log: NetLog) -> Self {
-        Self { auth, proxy: proxy.to_string(), sp: Arc::default(), log, on_player_change: None }
+        Self { auth, proxy: proxy.to_string(), sp: Arc::default(), given_up: Arc::new(tokio::sync::watch::Sender::new(0)), log, on_player_change: None }
     }
 
     /// Calls `f` whenever Spotify pushes a change to the player state.
@@ -122,9 +126,32 @@ impl Api {
         }
     }
 
+    /// Gives up the connection to Spotify, and any try at one: the app was suspended or
+    /// the network changed, so what was open is dead, or will be, without knowing it (a
+    /// request on it waits out its whole time limit). The next request connects anew at
+    /// once, and what was being read is asked for again there.
+    pub fn reconnect(&self) {
+        self.given_up.send_modify(|n| *n += 1);
+    }
+
     /// The internal-services connection, (re)connecting when needed.
     async fn sp(&self) -> Result<Arc<Sp>> {
+        loop {
+            let mut given_up = self.given_up.subscribe();
+            tokio::select! {
+                r = self.sp_once() => return r,
+                // (Whoever is connecting lets go of the lock the others wait for.)
+                _ = given_up.changed() => {}
+            }
+        }
+    }
+
+    async fn sp_once(&self) -> Result<Arc<Sp>> {
         let mut slot = self.sp.lock().await;
+        let since = *self.given_up.borrow();
+        if slot.since != since {
+            *slot = Connection { since, ..Default::default() };
+        }
         if let Some(sp) = slot.sp.as_ref().filter(|s| !s.needs_reconnect()) {
             return Ok(sp.clone());
         }
@@ -140,13 +167,10 @@ impl Api {
             anyhow::bail!("{why}");
         }
         // Never wait forever on a stalled network: everything else queues behind this.
-        let connect = async {
-            let token = self.auth.bearer().await?;
-            Sp::connect(&token, &self.proxy, self.on_player_change.clone()).await
-        };
+        let connect = self.auth.connect(|token| async move { Sp::connect(&token, &self.proxy, self.on_player_change.clone()).await });
         match tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timeout connecting to Spotify"))) {
             Ok(sp) => {
-                *slot = Connection { sp: Some(sp.clone()), failed: None };
+                *slot = Connection { sp: Some(sp.clone()), failed: None, since };
                 Ok(sp)
             }
             Err(e) => {
@@ -178,13 +202,21 @@ impl Api {
     async fn send_shared(&self, method: Method, path: &str, body: Option<Value>, cap: Option<usize>) -> Result<Arc<Value>> {
         let short = path.trim_start_matches(BASE).to_string();
         let started = Instant::now();
-        let r = match self.sp().await {
-            Ok(sp) => {
-                // Glass's own library index reads every playlist: give it longer.
-                let limit = if short.starts_with("/glass/") { REQUEST_TIMEOUT * 4 } else { REQUEST_TIMEOUT };
-                tokio::time::timeout(limit, sp.handle_shared(&method, &short, body.as_ref(), cap)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timeout {short}")))
+        let r = loop {
+            let mut given_up = self.given_up.subscribe();
+            let sp = match self.sp().await {
+                Ok(sp) => sp,
+                Err(e) => break Err(e),
+            };
+            // Glass's own library index reads every playlist: give it longer.
+            let limit = if short.starts_with("/glass/") { REQUEST_TIMEOUT * 4 } else { REQUEST_TIMEOUT };
+            tokio::select! {
+                r = tokio::time::timeout(limit, sp.handle_shared(&method, &short, body.as_ref(), cap)) => {
+                    break r.unwrap_or_else(|_| Err(anyhow::anyhow!("timeout {short}")));
+                }
+                // Read again on a new connection. (Not a change: it may have been made.)
+                _ = given_up.changed(), if method == Method::GET => {}
             }
-            Err(e) => Err(e),
         };
         let status = match &r {
             Ok(_) => "200".to_string(),

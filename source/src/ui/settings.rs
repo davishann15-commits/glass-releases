@@ -278,8 +278,8 @@ fn body(app: &mut App, ui: &mut Ui, c: &Ctx) {
     row(
         ui,
         c,
-        "Match Now Playing to the album's colors",
-        "Now Playing, its lyrics and visualizer, and the player bar take their colors from the cover of what's playing. The theme panel's album tab can spread them to every page or keep some of your theme's colors.",
+        "Match colors to the album cover",
+        "Every page, the lyrics, the visualizer and the player bar take their colors from the cover of what's playing. The theme panel's album tab can keep them to Now Playing, or keep some of your theme's colors.",
         |ui| {
             toggle(ui, &mut app.settings.album_colors);
         },

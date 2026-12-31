@@ -4,7 +4,7 @@
 //! default; when the device that was playing disappears altogether, playback
 //! pauses instead of carrying on through the speakers.
 
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,11 +35,14 @@ pub enum Change {
 }
 
 fn default_name() -> Option<String> {
-    rodio::cpal::default_host().default_output_device().and_then(|d| d.name().ok())
+    cpal::default_host().default_output_device().and_then(|d| d.description().ok().map(|d| d.name().to_owned()))
 }
 
 fn still_there(name: &str) -> bool {
-    rodio::cpal::default_host().output_devices().map(|mut ds| ds.any(|d| d.name().is_ok_and(|n| n == name))).unwrap_or(true)
+    cpal::default_host()
+        .output_devices()
+        .map(|mut ds| ds.any(|d| d.description().is_ok_and(|n| n.name() == name)))
+        .unwrap_or(true)
 }
 
 pub struct OutputWatch {

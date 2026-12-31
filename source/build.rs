@@ -5,6 +5,14 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Rustify Connect wire types (protobuf), generated from wire.proto.
+    println!("cargo:rerun-if-changed=src/rustify_connect/wire.proto");
+    protobuf_codegen::Codegen::new()
+        .pure()
+        .include("src/rustify_connect")
+        .input("src/rustify_connect/wire.proto")
+        .cargo_out_dir("connect")
+        .run_from_script();
     let target = std::env::var("TARGET").expect("cargo sets TARGET");
     if !target.contains("apple-darwin") {
         println!("cargo:rustc-link-lib=dylib=mp3lame");

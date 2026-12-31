@@ -16,6 +16,13 @@ comparison, including what can't be done and why.
 - A Spotify account. Playing songs from Spotify needs **Premium** (Spotify streams
   only to Premium accounts); with a free account Glass browses, plays Local Files
   and saves songs (Share ▸ Download as M4A/MP3).
+- Spotify no longer lets every Premium account play in players like the one built
+  into Glass (it has been ending that, account by account, since late 2025, and
+  doesn't let an account back in). On such an account Glass says so once and
+  plays through another of your devices instead, such as the Spotify app on the
+  same computer or phone, as its remote: lyrics, the queue and the rest work as
+  before; the sound is the other device's, so Glass's equalizer doesn't shape it
+  and the visualizer has nothing to draw from.
 - To build: Rust (`rustup`, stable)
 
 ## Install
@@ -68,11 +75,11 @@ and you return to Glass when it's done.
   left; lyrics on the right, following the song, with the audio visualizer
   under them (`V`). `Q` shows the queue; `P` shows the playlist, album or
   Liked Songs that's playing, so you can pick any song from it.
-- **Album colors** (Settings → Display, on by default): Now Playing takes its
-  colors from the cover, a soft wash behind everything and the cover's
-  most vivid color, brightened, as the accent. Songs change with a crossfade, and the new
+- **Album colors** (Settings → Display, on by default): the whole app takes its
+  colors from the cover of what's playing, a soft wash behind everything and the
+  cover's most vivid color, brightened, as the accent. Songs change with a crossfade, and the new
   colors bloom out from the artwork. The theme panel's album tab (`⌘T` →
-  album) spreads them to every page, as on iPhone, and keeps your theme's
+  album) can keep them to Now Playing and the player bar, and keeps your theme's
   colors for any of the accent, lyrics, visualizer or background you untick.
 - **Command bar** (`⌘K`): search your library, run commands ("queue",
   "theme panel", "liked songs"…), or press Enter to search Spotify.
@@ -136,9 +143,11 @@ Space pauses X too), and what X says shows in the player bar. Settings →
 Playback → *DJ voice* turns the talking off.
 
 How: Spotify answers the DJ with an empty context and a link to its session,
-which hands out the mix a page at a time with X's lines as SSML; Glass's
-copy of librespot-connect follows it (vendor/librespot-connect/GLASS.md),
-and `src/dj.rs` has each line spoken by Spotify's text-to-speech service.
+which hands out the mix a page at a time with X's lines as SSML. The Rustify
+engine currently loads the DJ as an ordinary context rather than following
+that session, so X's lines are not spoken yet (the same gap as the iOS
+Rustify port); `src/dj.rs` still has the line and voice support for when the
+Rustify player's DJ pages are wired in.
 
 ## Local files
 
@@ -197,8 +206,8 @@ server, so both devices need to be on the same network. On macOS and iOS,
 allow Glass when asked about your local network; on Linux with a firewall,
 allow mDNS (UDP 5353) and TCP 47321.
 
-Glass plays these files with a patched copy of librespot's player, kept in
-`vendor/librespot-playback` (see GLASS.md there for exactly what changed).
+Glass plays these files with Rustify's audio player (`vendor/rustify`), the same
+player that plays Spotify songs.
 
 ## Theme: `~/.config/glass/theme.toml`
 
@@ -485,13 +494,14 @@ api.rs           data client the UI calls with Web-API-shaped paths; logs every 
 sp/              Spotify's internal services (what the desktop app itself uses):
                  playlists, collection, batched metadata, recently played,
                  profiles, GraphQL search/artist/browse, Connect player state
-engine.rs        librespot session + player + Spotify Connect device
+engine.rs        Rustify player + Spotify Connect receiver (+ a data-only librespot session)
 recover.rs       carrying on after the connection to Spotify drops or a song can't
-                 be fetched: how often by itself, and for how long it waits
+                 be fetched: how often by itself, and for how long it waits; and
+                 what to do when Spotify refuses a song's key (wait, or play on
+                 another device from then on)
 logs.rs          log files, for now: a file a day in the cache folder's logs/
                  (macOS: ~/Library/Caches/Glass/logs), three days kept
-dsp.rs           6-band EQ, mono and soft limiter; opens the audio output when
-                 something plays (and lets it rest when nothing does)
+dsp.rs           6-band EQ and mono settings (Rustify's audio output applies them)
 downloads.rs     whole tracks from the CDN, in parallel, kept in the encrypted audio cache
 audio_out.rs     follows the system audio output (headphones coming and going)
 share.rs         local files between your Glass devices on the network
@@ -525,7 +535,6 @@ pages and Browse fail until Glass is updated.
 | `~/.config/glass/config.toml` | Lyrics and assistant settings (only once you create or change one) |
 | `~/Library/Application Support/Glass/settings.json` | Preferences, local folders, pins |
 | `~/Library/Application Support/Glass/session.json` | Spotify refresh token (mode 0600) |
-| `~/Library/Application Support/Glass/credentials.json` | librespot's reusable login (mode 0600) |
 | `~/Library/Application Support/Glass/downloads.json` | What's downloaded |
 | `~/Library/Application Support/Glass/device_id`, `data_device_id` | This computer's Connect IDs |
 | `~/Library/Caches/Glass/audio/` | Encrypted audio: streaming cache (size limit in Settings) and downloads |
@@ -573,7 +582,13 @@ instrumental, a live version, a missing song) and searches for word-synced
 records. Against your own account: `live_routes` and `live_player_state` only
 read; `live_playback` and `live_contexts` play at volume 0 (they take over
 your Spotify playback while they run); `live_dj` plays the DJ on a test device
-at volume 0 (it skips if something is playing); `live_download` fetches one
+at volume 0 (it skips if something is playing); `live_refused_key` (a debug
+build: no `--release`, and `GLASS_REFUSE_KEYS=<a file's path>`) plays a song at
+volume 0 on a test device to see what a refused key does (it skips if something
+is playing, unless `GLASS_LIVE_TAKE_OVER` is set); `live_play_elsewhere`
+(`GLASS_LIVE_DEVICE=<a device's name>`, the Spotify app open on this computer)
+plays one Liked Song aloud there for a few seconds, the way an account that gets
+no keys plays; `live_download` fetches one
 song into a throwaway cache; `live_playlist_edits` creates and deletes a test
 playlist. `live_save` and `live_save_many` save songs from JioSaavn and YouTube
 Music, and `live_get_a_song_from_running_glass` needs Glass running with

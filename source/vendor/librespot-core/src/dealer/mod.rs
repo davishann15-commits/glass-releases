@@ -52,9 +52,13 @@ impl From<WsError> for Error {
 const WEBSOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-const PING_TIMEOUT: Duration = Duration::from_secs(3);
+// Glass: 10 s, not 3: a phone's connection is often that slow for a moment (a weak
+// signal, the radio waking up), and each time the whole connection was dropped and
+// made again, with Spotify losing track of the device meanwhile.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
-const RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+// Glass: 3 s, not 10.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 
 const DEALER_REQUEST_HANDLERS_POISON_MSG: &str =
     "dealer request handlers mutex should not be poisoned";

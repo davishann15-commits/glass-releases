@@ -35,6 +35,8 @@ Changes (marked `Glass` in the source):
   connecting as well as the handshake. Upstream's block there isn't `async`, so
   it connected first, without a limit: an access point that didn't answer was
   waited on for over a minute instead of the next one being tried.
+- `src/dealer/mod.rs` — a ping has 10 s to be answered (upstream: 3), and a dealer that
+  couldn't be reached is tried again after 3 s (upstream: 10).
 - `src/session.rs` — `Session::glass_invalidated()`: a future that's done when
   the session is invalid (its connection closed or timed out, or `shutdown`).
   Nothing told a task that was waiting on something else; see

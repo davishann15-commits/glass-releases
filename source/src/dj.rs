@@ -35,22 +35,6 @@ pub fn forget_outro() {
     }
 }
 
-/// Decides, as Connect starts a song, what X says first. Returns the lines
-/// to say now (the last song's outro, this one's intro) and the ones to get
-/// ready (this song's outro, the next song's intro).
-pub fn on_track_start(t: &librespot_connect::glass::TrackStart) -> (Vec<Line>, Vec<Line>) {
-    let intro = Line::from_metadata(t.metadata, "intro");
-    let outro = Line::from_metadata(t.metadata, "outro");
-    // The last song's closing line, only if it played to its end (a skip from
-    // another Spotify app reaches Connect directly, without Glass's `forget_outro`).
-    let before = SHARED.pending_outro.lock().ok().and_then(|mut o| std::mem::replace(&mut *o, outro.clone())).filter(|_| t.after_end);
-    if !SHARED.voice_on.load(std::sync::atomic::Ordering::Relaxed) {
-        return (Vec::new(), Vec::new());
-    }
-    let next_intro = t.next.and_then(|(_, m)| Line::from_metadata(m, "intro"));
-    ([before, intro].into_iter().flatten().collect(), [outro, next_intro].into_iter().flatten().collect())
-}
-
 /// One of the DJ's lines.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -234,61 +218,77 @@ pub async fn clips(session: &Session, http: &reqwest::Client, cache: &Clips, lin
     Ok(out)
 }
 
-/// X speaking: the clips, one after another, on the system output.
+/// X speaking: the clips decoded by rustify-audio's Symphonia decoder and
+/// played through its cpal output (the same stack as Spotify songs and local files).
 pub struct Voice {
-    sink: rodio::Sink,
-    /// The output stays open on a thread of its own until the voice is dropped
-    /// (a stream can't move between threads; the voice can).
-    _output: std::sync::mpsc::Sender<()>,
+    player: rustify_audio::Player,
+    paused: std::sync::atomic::AtomicBool,
 }
 
 impl Voice {
-    /// `volume` as Glass's volume slider has it (0–1). Opening the output takes a
-    /// moment: call it off the UI thread.
+    fn clip_ext(data: &[u8]) -> &'static str {
+        if data.starts_with(b"ID3") || data.first() == Some(&0xff) {
+            "mp3"
+        } else if data.starts_with(b"fLaC") {
+            "flac"
+        } else if data.starts_with(b"RIFF") {
+            "wav"
+        } else if data.starts_with(b"OggS") {
+            "ogg"
+        } else if data.len() > 8 && &data[4..8] == b"ftyp" {
+            "m4a"
+        } else {
+            "mp3"
+        }
+    }
+
     pub fn play(clips: &[std::sync::Arc<Vec<u8>>], volume: f32) -> Option<Self> {
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (output, closed) = std::sync::mpsc::channel::<()>();
-        std::thread::Builder::new()
-            .name("dj-voice".into())
-            .spawn(move || {
-                let Ok(mut stream) = rodio::OutputStreamBuilder::open_default_stream() else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                stream.log_on_drop(false);
-                let _ = ready_tx.send(Some(rodio::Sink::connect_new(stream.mixer())));
-                // Until the Voice (the other end) goes away.
-                let _ = closed.recv();
-            })
-            .ok()?;
-        let sink = ready_rx.recv().ok()??;
-        sink.set_volume(volume * volume);
+        let mut samples: Vec<f32> = Vec::new();
+        let mut rate = 0u32;
+        let mut channels = 0u16;
         for c in clips {
-            if let Ok(d) = rodio::Decoder::new(std::io::Cursor::new(c.to_vec())) {
-                // The visualizer moves to X's voice too.
-                sink.append(librespot_playback::tap::tapped(d));
+            let Ok(audio) = rustify_audio::decode_file_bytes(c.as_ref().clone(), Self::clip_ext(c)) else { continue };
+            if audio.sample_rate == 0 || audio.samples.is_empty() {
+                continue;
+            }
+            if rate == 0 {
+                (rate, channels) = (audio.sample_rate, audio.channels.max(1));
+            }
+            if audio.sample_rate == rate && audio.channels.max(1) == channels {
+                samples.extend_from_slice(&audio.samples);
             }
         }
-        (!sink.empty()).then(|| {
-            sink.play();
-            Self { sink, _output: output }
-        })
+        if samples.is_empty() {
+            return None;
+        }
+        let player = rustify_audio::Player::play_owned(
+            samples,
+            rate,
+            channels,
+            None,
+            std::sync::Arc::new(rustify_audio::EqShared::new()),
+            volume,
+            "Glass DJ",
+        )
+        .ok()?;
+        Some(Self { player, paused: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn done(&self) -> bool {
-        self.sink.empty()
+        self.player.is_finished()
     }
 
     pub fn is_paused(&self) -> bool {
-        self.sink.is_paused()
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn toggle(&self) {
-        if self.sink.is_paused() { self.sink.play() } else { self.sink.pause() }
+        let playing = self.player.toggle_pause();
+        self.paused.store(!playing, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_volume(&self, v: f32) {
-        self.sink.set_volume(v * v);
+        self.player.set_volume(v.clamp(0.0, 1.0));
     }
 }
 
@@ -318,22 +318,6 @@ mod tests {
         assert_eq!(ssml_text("<speak>One from <entity type=\"artist\" uri=\"x\">Drake</entity>'s new album.</speak>"), "One from Drake's new album.");
         assert_eq!(ssml_text("<speak>Here&apos;s &apos;Free Bird&apos;.</speak>"), "Here's 'Free Bird'.");
         assert_eq!(ssml_text("<speak>Next, &apos;sweet&apos; songs.</speak>"), "Next, 'sweet' songs.");
-    }
-
-    #[test]
-    fn a_closing_line_is_said_only_after_the_song_ends() {
-        let says = |n: &str| -> HashMap<String, String> {
-            [("narration.outro.ssml", format!("<speak>That was {n}.</speak>")), ("narration.outro.voice", "VOICE1".into())].into_iter().map(|(k, v)| (k.to_string(), v)).collect()
-        };
-        let (a, b, c) = (says("A"), says("B"), says("C"));
-        let start = |m, after_end| on_track_start(&librespot_connect::glass::TrackStart { uri: "spotify:track:x", playing: true, metadata: m, next: None, after_end }).0;
-        forget_outro();
-        start(&a, false);
-        // Skipped from another app: A's closing line isn't said.
-        assert!(start(&b, false).is_empty());
-        // B played to its end: it is.
-        assert_eq!(start(&c, true).iter().map(Line::text).collect::<Vec<_>>(), ["That was B."]);
-        forget_outro();
     }
 
     #[test]

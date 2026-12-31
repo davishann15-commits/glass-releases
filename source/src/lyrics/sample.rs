@@ -7,8 +7,18 @@ use super::{Credit, Lyrics, Match, Outcome, ProviderId, Source, TrackRef, ttml};
 use std::sync::Arc;
 
 /// The demo's lines, each sung over `LINE_MS` from `start(i)`.
-pub const LINES: [&str; 6] =
-    ["City lights are slowly fading", "Every corner hums a tune", "We let the evening carry us", "drifting softly past the moon", "Count the windows, one by one", "till the morning finds us here"];
+pub const LINES: &[&str] = &[
+    "City lights are slowly fading",
+    "Every corner hums a tune",
+    "We let the evening carry us",
+    "drifting softly past the moon",
+    "Count the windows, one by one",
+    "till the morning finds us here",
+    "Leave the radio on low",
+    "there is nowhere left to go",
+    "Golden on the garden wall",
+    "hear the quiet after all",
+];
 const LINE_MS: u64 = 4_600;
 
 pub fn start(i: usize) -> u64 {
@@ -78,7 +88,7 @@ pub fn outcome(t: &TrackRef) -> Outcome {
 
 /// Japanese lines for the `cjk` demo, also written for Glass: a long one that
 /// wraps, and one that mixes in English words.
-pub const CJK_LINES: [&str; 6] = [
+pub const CJK_LINES: &[&str] = &[
     "街の灯りがゆっくり消えていく",
     "どの角にも歌が聞こえる",
     "夕暮れに身をまかせて",
@@ -139,7 +149,7 @@ mod tests {
         let t = TrackRef { key: "spotify:track:demo".into(), title: "Demo".into(), artists: vec!["Glass".into()], duration_ms: 214_000, ..Default::default() };
         let Outcome::Found { lyrics, .. } = outcome(&t) else { panic!() };
         assert_eq!(lyrics.timing, Timing::Syllable);
-        assert_eq!(lyrics.lines.len(), 6);
+        assert_eq!(lyrics.lines.len(), LINES.len());
         assert_eq!(lyrics.lines[0].text, "City lights are slowly fading");
         assert_eq!(lyrics.lines[2].voice, Voice::Other);
         assert_eq!(lyrics.lines[5].voice, Voice::Group);

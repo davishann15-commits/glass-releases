@@ -1444,7 +1444,12 @@ fn lyrics_translate_below_or_instead_with_the_assistant() {
         "flotando suave junto a la luna",
         "Cuenta las ventanas, una a una",
         "hasta que la mañana nos encuentre aquí",
+        "Deja la radio bajita",
+        "no queda adónde ir",
+        "Dorado en el muro del jardín",
+        "escucha la calma al final",
     ];
+    assert_eq!(spanish.len(), crate::lyrics::sample::LINES.len(), "a line for each of the demo's");
     let answer = json!({ "source_language": "en", "lines": spanish }).to_string();
     let (mut h, seen, _) = ai_harness(vec![models_reply(), (200, sse(&answer, &[]))], true);
     {
@@ -1743,12 +1748,20 @@ fn now_playing_takes_the_album_colors() {
 #[test]
 fn album_colors_on_every_page_by_choice() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Other pages keep the theme's colors: no wash behind them.
+    // Every page has them from the start.
     let mut h = harness(vec2(1280.0, 820.0), |a| a.route = Route::Home);
     album_cover(&mut h);
     h.run_steps(4);
+    assert!(h.state().settings.album_everywhere && h.state().album_colors.washed());
+    // Kept to Now Playing: other pages have the theme's colors, and no wash behind them.
+    let mut h = harness(vec2(1280.0, 820.0), |a| {
+        a.route = Route::Home;
+        a.settings.album_everywhere = false;
+    });
+    album_cover(&mut h);
+    h.run_steps(4);
     assert!(!h.state().album_colors.washed());
-    // The theme panel's album tab: "everywhere", as on iPhone.
+    // The theme panel's album tab: "everywhere".
     h.state_mut().theme_panel = true;
     h.state_mut().theme_tab = 3;
     h.run_steps(2);
@@ -1930,6 +1943,184 @@ fn a_pause_calls_off_carrying_on() {
     h.state_mut().pb.is_playing = true;
     h.state_mut().apply_player_state(serde_json::Value::Null);
     assert!(!h.state().pb.is_playing);
+}
+
+/// The account's devices as Spotify lists them, for the tests of playing elsewhere.
+fn devices_with(extra: &[(&str, &str)]) -> serde_json::Value {
+    let mut list = vec![serde_json::json!({ "id": "glass", "name": "Glass", "type": "Computer", "is_active": false })];
+    list.extend(extra.iter().map(|(id, kind)| serde_json::json!({ "id": id, "name": format!("{id} name"), "type": kind, "is_active": false })));
+    serde_json::json!({ "devices": list })
+}
+
+#[test]
+fn a_key_spotify_holds_back_pauses_and_says_so() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |_| {});
+    h.state_mut().pb.is_playing = true;
+    // An account that gets keys (the player has already waited and asked again).
+    h.state_mut().key_refused("spotify:track:x", 12_000, true);
+    let app = h.state();
+    assert!(!app.pb.is_playing && app.pending_play.is_none(), "paused where it was; nothing asks again by itself");
+    assert_eq!(app.pb.progress_ms, 12_000);
+    assert!(!app.elsewhere, "the account still plays here");
+    assert!(toasted(&h, "isn't letting this computer play right now"));
+    assert!(!toasted(&h, "isn't available"), "and it isn't blamed on the song");
+}
+
+#[test]
+fn an_account_spotify_gives_no_keys_plays_on_its_other_device() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.pb.device = None;
+        app.devices = Some(devices_with(&[("kitchen", "Speaker"), ("spotify", "Computer")]));
+        app.here_name = "spotify name".into();
+    });
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    let app = h.state();
+    assert!(app.elsewhere && app.engine.is_none(), "Glass stops being a device of its own");
+    assert!(app.pb.is_playing && app.pending_play.is_none(), "the song carries on on the Spotify app");
+    assert!(toasted(&h, "Playing on spotify name instead"), "said in full the first time");
+    assert!(!toasted(&h, "isn't available"), "and never blamed on the song");
+    assert!(app.engine_status.contains("doesn't let this account play inside Glass"));
+    assert_eq!(app.settings.told_no_keys, app.user_id());
+    // The list in Devices leaves out the device Glass no longer is.
+    h.state_mut().right = RightPanel::Devices;
+    h.state_mut().settings.right_open = true;
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("spotify name").is_some());
+}
+
+#[test]
+fn an_account_that_has_played_here_is_not_written_off_for_one_refusal() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.devices = Some(devices_with(&[("spotify", "Computer")]));
+        app.here_name = "spotify name".into();
+        app.settings.had_keys = app.user_id();
+    });
+    assert!(!h.state().user_id().is_empty());
+    // Right after the app started, before Spotify has given it any key this time.
+    for _ in 0..2 {
+        h.state_mut().key_refused("spotify:track:x", 0, false);
+        assert!(!h.state().elsewhere && !h.state().pb.is_playing, "a passing refusal: paused, and said");
+    }
+    assert!(toasted(&h, "isn't letting this computer play right now"));
+    // It keeps being refused: this account is one Spotify has stopped giving keys.
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    assert!(h.state().elsewhere && h.state().settings.had_keys.is_empty(), "and the next launch knows at once");
+}
+
+#[test]
+fn with_no_other_device_the_song_waits_for_one() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.pb.device = None;
+        // Only Glass's own device (still listed), a speaker nobody picked and a
+        // computer somewhere else.
+        app.devices = Some(devices_with(&[("kitchen", "Speaker"), ("pc", "Computer")]));
+        app.here_name = "spotify name".into();
+    });
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    assert!(h.state().elsewhere && !h.state().pb.is_playing && h.state().pending_play.is_some(), "nothing starts on a speaker or a computer in another room");
+    // That list is an old one (it's asked for once a minute): nothing is said until a
+    // current one shows there's really nowhere to play.
+    assert!(!toasted(&h, "Open Spotify on this computer"));
+    h.state_mut().devices_at = Some(std::time::Instant::now());
+    h.state_mut().other_device_showed_up();
+    assert!(toasted(&h, "Open Spotify on this computer") && h.state().pending_play.is_some());
+    assert_eq!(h.state().settings.told_no_keys, h.state().user_id(), "which is the account being told why");
+    // Spotify is opened on this computer: it shows up in the list under this
+    // computer's name, and the song starts there.
+    h.state_mut().devices = Some(devices_with(&[("kitchen", "Speaker"), ("pc", "Computer"), ("spotify", "Computer")]));
+    h.state_mut().other_device_showed_up();
+    assert!(h.state().pb.is_playing && h.state().pending_play.is_none());
+    // Later, with nothing active: Play goes to it without more words.
+    h.state_mut().pb.is_playing = false;
+    let before = h.state().toasts.len();
+    h.state_mut().act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(h.state().pb.is_playing && h.state().pending_play.is_none());
+    assert_eq!(h.state().toasts.len(), before);
+}
+
+#[test]
+fn a_device_picked_in_devices_takes_the_waiting_song() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.pb.device = None;
+        app.devices = Some(devices_with(&[("kitchen", "Speaker")]));
+    });
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    assert!(h.state().pending_play.is_some());
+    h.state_mut().act(Action::Transfer("kitchen".into()));
+    h.run_steps(2);
+    assert!(h.state().pb.is_playing && h.state().pending_play.is_none(), "the speaker was asked for");
+    // And it's where the next Play goes.
+    h.state_mut().pb.is_playing = false;
+    h.state_mut().act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(h.state().pb.is_playing && h.state().pending_play.is_none());
+}
+
+#[test]
+fn a_song_that_waited_too_long_is_not_started_by_picking_a_device() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.pb.device = None;
+        app.devices = Some(devices_with(&[("kitchen", "Speaker")]));
+    });
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    h.state_mut().pending_play.as_mut().expect("it waits for a device").until = crate::recover::Deadline::within(std::time::Duration::ZERO);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    h.state_mut().act(Action::Transfer("kitchen".into()));
+    h.run_steps(2);
+    let app = h.state();
+    assert!(app.pending_play.is_none() && app.sent_elsewhere.is_none() && !app.pb.is_playing, "the speaker is only made the device");
+}
+
+#[test]
+fn a_device_that_takes_a_play_and_stays_silent_is_given_up_on() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(vec2(1280.0, 820.0), |app| {
+        app.own_device = Some("glass".into());
+        app.pb.device = None;
+        app.devices = Some(devices_with(&[("spotify", "Computer")]));
+        app.here_name = "spotify name".into();
+    });
+    h.state_mut().key_refused("spotify:track:x", 0, false);
+    assert!(h.state().sent_elsewhere.is_some() && h.state().pb.is_playing, "sent to the Spotify app, and watched");
+    // Spotify's own report, a moment behind, doesn't make it look paused meanwhile.
+    h.state_mut().apply_player_state(serde_json::Value::Null);
+    h.state_mut().apply_player_state(serde_json::json!({ "device": { "id": "spotify", "name": "spotify name" }, "is_playing": false }));
+    assert!(h.state().pb.is_playing && h.state().sent_elsewhere.is_some());
+    // It plays: nothing left to watch.
+    h.state_mut().apply_player_state(serde_json::json!({ "device": { "id": "spotify", "name": "spotify name" }, "is_playing": true }));
+    assert!(h.state().sent_elsewhere.is_none() && h.state().pb.is_playing);
+
+    // Later the app has quit, though Spotify still lists it: Play does nothing there.
+    h.state_mut().apply_player_state(serde_json::json!({ "device": { "id": "spotify", "name": "spotify name" }, "is_playing": false }));
+    h.state_mut().act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(h.state().pb.is_playing && h.state().sent_elsewhere.is_some());
+    h.state_mut().sent_elsewhere.as_mut().unwrap().until = std::time::Instant::now();
+    h.run_steps(2);
+    let app = h.state();
+    assert!(!app.pb.is_playing && app.sent_elsewhere.is_none(), "not shown as playing for ever");
+    assert!(app.pending_play.is_some(), "the song waits for a device that answers");
+    assert!(toasted(&h, "spotify name didn't start playing"));
+    // Pressing play asks it again (Spotify may be open again by now).
+    h.state_mut().act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(h.state().pb.is_playing && h.state().sent_elsewhere.is_some());
+    // And pausing meanwhile isn't taken for a device that didn't start.
+    h.state_mut().act(Action::TogglePlay);
+    h.run_steps(2);
+    assert!(!h.state().pb.is_playing && h.state().sent_elsewhere.is_none());
 }
 
 #[test]

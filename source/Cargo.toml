@@ -1,8 +1,8 @@
 [package]
 name = "glass"
-version = "1.0.0-beta.24"
+version = "1.0.0-beta.26"
 edition = "2024"
-description = "A Spotify player with synced lyrics, translation and a visualizer (librespot + egui)"
+description = "A Spotify player with synced lyrics, translation and a visualizer (Rustify + egui)"
 license = "MIT"
 
 [dependencies]
@@ -13,23 +13,33 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # which adds nothing to the binary. Its rustls option would add a second rustls
 # (0.22, through hyper-proxy2) next to reqwest's: 0.8 MB more, measured.
 librespot-core = "0.8"
-librespot-playback = { version = "0.8", features = ["rodio-backend"] }
-librespot-connect = "0.8"
 librespot-oauth = "0.8"
 librespot-metadata = "0.8"
 librespot-protocol = "0.8"
 librespot-audio = "0.8"
+# Rustify's playback stack (vendored in vendor/rustify): PlayPlay key derivation and
+# stream fetching, Symphonia decoding, the audio thread's blend/EQ/limiter output, and
+# the queue/player service. Glass's playback engine uses these instead of librespot's
+# player and Connect stack; the librespot crates above remain for Spotify's data
+# services (downloads, DJ clips, lyrics and the existing audio cache).
+rustify-core = { path = "vendor/rustify/rustify-core" }
+rustify-audio = { path = "vendor/rustify/rustify-audio" }
+rustify-player = { path = "vendor/rustify/rustify-player" }
 protobuf = "3.7"
+# Rustify Connect receiver (src/rustify_connect).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+ring = "0.17"
+flate2 = "1"
 http = "1"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "6"
 souvlaki = "0.8"
-# Local files: the formats Local Files lists (see local::EXTENSIONS).
-rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-flac", "symphonia-ogg", "symphonia-vorbis", "symphonia-isomp4", "symphonia-aac", "symphonia-alac", "symphonia-wav", "symphonia-pcm", "symphonia-aiff"] }
+# Following the system's audio output (see audio_out.rs), on the same cpal as Rustify's audio.
+cpal = "0.18"
 lofty = "0.25"
 biquad = "0.6"
 open = "5"
@@ -59,7 +69,7 @@ rand = "0.8"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 # Share ▸ "Download as …" (src/save_song): JioSaavn's media URLs are DES-encrypted,
-# AAC is decoded with the symphonia rodio already uses, and MP3s are encoded by LAME,
+# AAC is decoded with the symphonia Rustify's decoder already uses, and MP3s are encoded by LAME,
 # linked as a library of its own (see build.rs).
 des = "0.8"
 ecb = "0.1"
@@ -68,6 +78,8 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "iso
 [build-dependencies]
 # Builds LAME from vendor/lame-3.100 on macOS.
 autotools = "0.2.6"
+# Generates the Rustify Connect wire types (src/rustify_connect/wire.proto).
+protobuf-codegen = "3.7"
 
 # Linux: windows through X11 or Wayland, whichever the session runs.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -156,15 +168,10 @@ jsonwebtoken = { version = "9", features = ["use_pem"] }
 egui_kittest = "0.36"
 rsa = "0.9"
 
-# librespot-playback with Glass's changes: local files (tolerant matching of a
-# playlist's local songs to files, more formats, any sample rate and channel
-# count), immediate pause and seek, an output that stops while paused and can
-# fail without panicking, and the visualizer's tap. See
-# vendor/librespot-playback/GLASS.md.
+# Rustify's vendored decoder patch (Symphonia Vorbis), and the data-service
+# librespot crates Glass still uses (see vendor/rustify and vendor/librespot-core).
 [patch.crates-io]
-librespot-playback = { path = "vendor/librespot-playback" }
-# librespot-connect with the DJ (see vendor/librespot-connect/GLASS.md).
-librespot-connect = { path = "vendor/librespot-connect" }
+symphonia-codec-vorbis = { path = "vendor/rustify/vendor/symphonia-codec-vorbis" }
 # librespot-core with idle HTTP connections closed (see vendor/librespot-core/GLASS.md).
 librespot-core = { path = "vendor/librespot-core" }
 # epaint with a narrower font atlas (see vendor/epaint/GLASS.md).
